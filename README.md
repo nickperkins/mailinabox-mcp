@@ -189,7 +189,8 @@ On every push and pull request, CI ([`.github/workflows/ci.yml`](.github/workflo
 
 - lint, format and type checks
 - the tests on Python 3.10–3.13
-- the integration test against Nextcloud 27 (what Mail-in-a-Box installs) and the latest stable Nextcloud
+- the integration test on Dovecot 2.3 with Nextcloud 27 (what Mail-in-a-Box runs), and on Dovecot 2.4 with the
+  latest stable Nextcloud
 - a Docker build and smoke test
 
 Contributor and agent conventions are in [AGENTS.md](AGENTS.md).

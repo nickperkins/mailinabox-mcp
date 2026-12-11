@@ -51,16 +51,21 @@ jobs:
         run: uv run pytest -q
 
   integration:
-    name: Integration (Nextcloud ${{ matrix.nextcloud }})
-    # Pinned: Mail-in-a-Box runs Dovecot 2.3 and so does 24.04. ubuntu-latest (26.04) ships
-    # Dovecot 2.4, whose config format tests/integration/setup.sh does not use.
-    runs-on: ubuntu-24.04
+    name: Integration (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        # 27 is the major version Mail-in-a-Box installs; stable catches upcoming changes.
-        nextcloud: ["27-apache", "stable-apache"]
+        include:
+          # What Mail-in-a-Box runs today: Dovecot 2.3 and Nextcloud 27.
+          - name: Dovecot 2.3, Nextcloud 27
+            os: ubuntu-24.04
+            nextcloud: 27-apache
+          # Latest of both, to catch upcoming changes: Dovecot 2.4 (Ubuntu 26.04+) and Nextcloud stable.
+          - name: Dovecot 2.4, Nextcloud stable
+            os: ubuntu-latest
+            nextcloud: stable-apache
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7

@@ -38,8 +38,7 @@ uv run pytest                        # unit + HTTP tests (integration auto-skips
 uv lock --check                      # if you changed dependencies, commit uv.lock too
 ```
 
-To run the integration test locally (needs root, Docker, and Ubuntu 24.04 or earlier / Debian 12, because the
-fixture config is for Dovecot 2.3, as on Mail-in-a-Box; Ubuntu 26.04 ships Dovecot 2.4):
+To run the integration test locally (needs root, Docker and Ubuntu/Debian; works with Dovecot 2.3 or 2.4):
 
 ```sh
 sudo tests/integration/setup.sh                      # NEXTCLOUD_IMAGE=nextcloud:stable-apache to try newer
@@ -89,7 +88,9 @@ uv run pytest -v tests/test_integration.py
 - Any change that touches IMAP, SMTP or DAV behaviour should add or extend an assertion in
   `tests/test_integration.py`. Unit tests can't catch server quirks.
 - The integration test must only touch data it creates: tag it with the per-run `tag` and clean it up.
-- CI runs the integration test against Nextcloud 27 and the current stable release. Both must pass.
+- CI runs the integration test twice: on Dovecot 2.3 with Nextcloud 27 (what Mail-in-a-Box runs), and on
+  Dovecot 2.4 with the latest stable Nextcloud. Both must pass. `tests/integration/setup.sh` writes a config
+  for each Dovecot version, so when you change one, change the other to match.
 
 ## Safety
 
