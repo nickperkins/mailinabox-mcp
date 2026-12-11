@@ -2,14 +2,16 @@
 
 Skipped unless MIAB_INTEGRATION=1. Uses the normal MIAB_* variables. It sends mail to the account
 itself and creates (then deletes) its own events, tasks and contacts, plus a folder named
-"MCP-Test.Tëst". Point it at a test account, not one you care about.
+"MCP-Test.Tëst<tag>". Point it at a test account, not one you care about.
+
+tests/integration/setup.sh starts suitable throwaway servers; see AGENTS.md.
 """
 
 from __future__ import annotations
 
 import asyncio
-import datetime as dt
 import base64
+import datetime as dt
 import json
 import os
 import sys
@@ -52,8 +54,9 @@ class Session:
 
 
 def _params() -> StdioServerParameters:
-    return StdioServerParameters(command=sys.executable, args=["-m", "mailinabox_mcp.server"],
-                                 env={**os.environ, "MCP_TRANSPORT": "stdio"})
+    return StdioServerParameters(
+        command=sys.executable, args=["-m", "mailinabox_mcp.server"], env={**os.environ, "MCP_TRANSPORT": "stdio"}
+    )
 
 
 def test_end_to_end() -> None:
@@ -73,12 +76,18 @@ async def _run() -> None:
         assert {"INBOX", "Sent", "Trash", "Drafts"} <= folders
 
         att = base64.b64encode(b"hello attachment\n").decode()
-        sent = await s.call("send_email", {
-            "to": [me], "subject": f"Test {tag}", "body": "Plain body line",
-            "html_body": "<p>Hello <b>html</b> <a href='https://example.com'>link</a></p>",
-            "attachments": [{"filename": "note.txt", "content_base64": att, "content_type": "text/plain"}],
-        })
-        assert sent["saved_to"] == "Sent" and sent["recipients"] == [me]
+        sent = await s.call(
+            "send_email",
+            {
+                "to": [me],
+                "subject": f"Test {tag}",
+                "body": "Plain body line",
+                "html_body": "<p>Hello <b>html</b> <a href='https://example.com'>link</a></p>",
+                "attachments": [{"filename": "note.txt", "content_base64": att, "content_type": "text/plain"}],
+            },
+        )
+        assert sent["saved_to"] == "Sent"
+        assert sent["recipients"] == [me]
         msg = await s.wait_for("INBOX", f"Test {tag}")
         assert msg["unread"]
         full = await s.call("read_email", {"folder": "INBOX", "uid": msg["uid"]})
@@ -130,25 +139,40 @@ async def _run() -> None:
 
         # --------------------------------------------------------- calendar
         cals = await s.call("list_calendars")
-        assert cals and "VEVENT" in cals[0]["components"]
+        assert cals
+        assert "VEVENT" in cals[0]["components"]
         day = (dt.date.today() + dt.timedelta(days=7)).isoformat()
-        ev = await s.call("create_event", {
-            "summary": f"Meeting {tag}", "start": f"{day}T10:00", "end": f"{day}T11:30",
-            "location": "Room 1", "description": "Agenda", "reminder_minutes": [15]})
-        assert ev["start"].startswith(f"{day}T10:00") and ev["reminders"]
+        ev = await s.call(
+            "create_event",
+            {
+                "summary": f"Meeting {tag}",
+                "start": f"{day}T10:00",
+                "end": f"{day}T11:30",
+                "location": "Room 1",
+                "description": "Agenda",
+                "reminder_minutes": [15],
+            },
+        )
+        assert ev["start"].startswith(f"{day}T10:00")
+        assert ev["reminders"]
         allday = await s.call("create_event", {"summary": f"Holiday {tag}", "start": day, "end": day})
-        assert allday["all_day"] and allday["end"] == (dt.date.fromisoformat(day) + dt.timedelta(days=1)).isoformat()
-        weekly = await s.call("create_event", {"summary": f"Weekly {tag}", "start": f"{day}T08:00",
-                                               "recurrence_rule": "FREQ=WEEKLY;COUNT=3"})
+        assert allday["all_day"]
+        assert allday["end"] == (dt.date.fromisoformat(day) + dt.timedelta(days=1)).isoformat()
+        weekly = await s.call(
+            "create_event",
+            {"summary": f"Weekly {tag}", "start": f"{day}T08:00", "recurrence_rule": "FREQ=WEEKLY;COUNT=3"},
+        )
         end_range = (dt.date.fromisoformat(day) + dt.timedelta(days=30)).isoformat()
         events = await s.call("list_events", {"start": day, "end": end_range, "query": tag})
         names = [e["summary"] for e in events]
         assert names.count(f"Weekly {tag}") == 3, names
-        assert f"Meeting {tag}" in names and f"Holiday {tag}" in names
+        assert f"Meeting {tag}" in names
+        assert f"Holiday {tag}" in names
         assert events == sorted(events, key=lambda e: e["start"][:10])
 
         moved_ev = await s.call("update_event", {"href": ev["href"], "start": f"{day}T14:00", "location": ""})
-        assert moved_ev["start"].startswith(f"{day}T14:00") and moved_ev["end"].startswith(f"{day}T15:30")
+        assert moved_ev["start"].startswith(f"{day}T14:00")
+        assert moved_ev["end"].startswith(f"{day}T15:30")
         assert moved_ev.get("location") is None
         for e in (ev, allday, weekly):
             await s.call("delete_event", {"href": e["href"]})
@@ -166,20 +190,28 @@ async def _run() -> None:
         # --------------------------------------------------------- contacts
         books = await s.call("list_address_books")
         assert books
-        c = await s.call("create_contact", {
-            "given_name": "Ada", "family_name": f"Lovelace{tag}",
-            "emails": [{"email": f"ada{tag}@example.org", "type": ["work"]}],
-            "phones": [{"number": "+61 2 9999 1234", "type": ["cell"]}],
-            "organization": "Analytical Engines", "birthday": "1815-12-10",
-            "addresses": [{"type": "home", "street": "1 Main St", "city": "London", "country": "UK"}],
-        })
-        assert c["name"] == f"Ada Lovelace{tag}" and c["emails"][0]["type"] == ["work"]
+        c = await s.call(
+            "create_contact",
+            {
+                "given_name": "Ada",
+                "family_name": f"Lovelace{tag}",
+                "emails": [{"email": f"ada{tag}@example.org", "type": ["work"]}],
+                "phones": [{"number": "+61 2 9999 1234", "type": ["cell"]}],
+                "organization": "Analytical Engines",
+                "birthday": "1815-12-10",
+                "addresses": [{"type": "home", "street": "1 Main St", "city": "London", "country": "UK"}],
+            },
+        )
+        assert c["name"] == f"Ada Lovelace{tag}"
+        assert c["emails"][0]["type"] == ["work"]
         for q in (f"lovelace{tag}", f"ada{tag}@", "9999 1234"):
             found = await s.call("search_contacts", {"query": q})
             assert [x["href"] for x in found] == [c["href"]], (q, found)
-        upd = await s.call("update_contact", {"href": c["href"], "title": "Countess",
-                                              "phones": [{"number": "+44 20 7946 0000"}]})
-        assert upd["title"] == "Countess" and [p["number"] for p in upd["phones"]] == ["+44 20 7946 0000"]
+        upd = await s.call(
+            "update_contact", {"href": c["href"], "title": "Countess", "phones": [{"number": "+44 20 7946 0000"}]}
+        )
+        assert upd["title"] == "Countess"
+        assert [p["number"] for p in upd["phones"]] == ["+44 20 7946 0000"]
         assert upd["addresses"][0]["city"] == "London"
         await s.call("delete_contact", {"href": c["href"]})
         assert not await s.call("search_contacts", {"query": f"lovelace{tag}"})

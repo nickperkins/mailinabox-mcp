@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint, format & types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Lockfile is up to date
+        run: uv lock --check
+      - run: uv sync --locked
+      - name: Ruff lint
+        run: uv run ruff check --output-format=github .
+      - name: Ruff format
+        run: uv run ruff format --check --diff .
+      - name: Mypy (strict)
+        run: uv run mypy
+
+  test:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.10 is what Mail-in-a-Box's Ubuntu 22.04 ships.
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked
+      - name: Unit and HTTP transport tests
+        run: uv run pytest -q
+
+  integration:
+    name: Integration (Nextcloud ${{ matrix.nextcloud }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # 27 is the major version Mail-in-a-Box installs; stable catches upcoming changes.
+        nextcloud: ["27-apache", "stable-apache"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - name: Start Dovecot and Nextcloud
+        run: sudo NEXTCLOUD_IMAGE=nextcloud:${{ matrix.nextcloud }} tests/integration/setup.sh
+      - name: Start SMTP test server
+        run: |
+          nohup uv run python tests/integration/smtp_server.py /srv/miab-test/test.env > smtp.log 2>&1 &
+          for _ in $(seq 1 30); do
+            (echo > /dev/tcp/127.0.0.1/10465) 2>/dev/null && exit 0
+            sleep 1
+          done
+          cat smtp.log; exit 1
+      - name: End-to-end test through MCP
+        run: |
+          set -a; . /srv/miab-test/test.env; set +a
+          uv run pytest -v tests/test_integration.py
+      - name: Server logs
+        if: failure()
+        run: |
+          echo "::group::SMTP"; cat smtp.log || true; echo "::endgroup::"
+          echo "::group::Dovecot"; sudo cat /srv/miab-test/dovecot/dovecot.log || true; echo "::endgroup::"
+          echo "::group::Nextcloud"; docker logs miab-test-nextcloud 2>&1 | tail -200; echo "::endgroup::"
+
+  docker:
+    name: Docker image builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: docker build -t mailinabox-mcp:ci .
+      - name: Smoke test
+        run: |
+          docker run -d --name mcp -p 127.0.0.1:8765:8765 \
+            -e MIAB_HOST=box.example.com -e MIAB_USER=me@example.com -e MIAB_PASSWORD=x \
+            -e MCP_AUTH_TOKEN=ci-token mailinabox-mcp:ci
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8765/health && break
+            sleep 1
+          done
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8765/mcp)" = 401
+          docker logs mcp

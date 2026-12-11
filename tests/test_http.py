@@ -24,12 +24,20 @@ def _free_port() -> int:
 @pytest.fixture(scope="module")
 def server():
     port = _free_port()
-    env = {**os.environ, "MIAB_HOST": "box.example.com", "MIAB_USER": "me@example.com", "MIAB_PASSWORD": "x",
-           "MIAB_ENV_FILE": "/nonexistent", "MCP_TRANSPORT": "http", "MCP_HTTP_PORT": str(port),
-           "MCP_AUTH_TOKEN": TOKEN}
+    env = {
+        **os.environ,
+        "MIAB_HOST": "box.example.com",
+        "MIAB_USER": "me@example.com",
+        "MIAB_PASSWORD": "x",
+        "MIAB_ENV_FILE": "/nonexistent",
+        "MCP_TRANSPORT": "http",
+        "MCP_HTTP_PORT": str(port),
+        "MCP_AUTH_TOKEN": TOKEN,
+    }
     env.pop("MCP_ALLOWED_HOSTS", None)
-    proc = subprocess.Popen([sys.executable, "-m", "mailinabox_mcp.server"], env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "mailinabox_mcp.server"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    )
     base = f"http://127.0.0.1:{port}"
     for _ in range(100):
         try:
@@ -62,9 +70,11 @@ def test_mcp_session_over_http(server: str) -> None:
     from mcp.client.streamable_http import streamable_http_client
 
     async def run() -> set[str]:
-        async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
-            async with Client(streamable_http_client(f"{server}/mcp", http_client=http)) as c:
-                return {t.name for t in (await c.list_tools()).tools}
+        async with (
+            httpx2.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
+            Client(streamable_http_client(f"{server}/mcp", http_client=http)) as c,
+        ):
+            return {t.name for t in (await c.list_tools()).tools}
 
     names = asyncio.run(run())
     assert {"search_emails", "list_events", "search_contacts", "send_email"} <= names

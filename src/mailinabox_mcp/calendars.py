@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import logging
 import uuid
 import xml.etree.ElementTree as ET
 from typing import Any
@@ -11,7 +13,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import icalendar
 import recurring_ical_events
 
-from .dav import NS, DAVClient, DAVError, _q, find_collection
+from .dav import NS, DAVClient, DAVError, _q, find_collection, xml_bytes
+
+log = logging.getLogger(__name__)
 
 ICS = "text/calendar"
 
@@ -86,25 +90,35 @@ class CalendarClient:
     # --------------------------------------------------------------- calendars
     def list_calendars(self) -> list[dict[str, Any]]:
         home = self.dav.home("calendar")
-        resp = self.dav.propfind(home, [
-            "d:resourcetype", "d:displayname", "c:calendar-description",
-            "c:supported-calendar-component-set", "ical:calendar-color", "c:calendar-timezone",
-        ], depth=1)
-        cals = []
+        resp = self.dav.propfind(
+            home,
+            [
+                "d:resourcetype",
+                "d:displayname",
+                "c:calendar-description",
+                "c:supported-calendar-component-set",
+                "ical:calendar-color",
+                "c:calendar-timezone",
+            ],
+            depth=1,
+        )
+        cals: list[dict[str, Any]] = []
         for r in resp:
             if not r.has_resourcetype(_q("c:calendar")):
                 continue
             comps_el = r.props.get(_q("c:supported-calendar-component-set"))
             comps = [c.get("name") for c in comps_el.findall("c:comp", NS)] if comps_el is not None else []
             href = r.href if r.href.endswith("/") else r.href + "/"
-            cals.append({
-                "id": href.rstrip("/").rsplit("/", 1)[-1],
-                "name": r.text(_q("d:displayname")) or href.rstrip("/").rsplit("/", 1)[-1],
-                "href": href,
-                "description": r.text(_q("c:calendar-description")),
-                "color": r.text(_q("ical:calendar-color")),
-                "components": comps or ["VEVENT", "VTODO"],
-            })
+            cals.append(
+                {
+                    "id": href.rstrip("/").rsplit("/", 1)[-1],
+                    "name": r.text(_q("d:displayname")) or href.rstrip("/").rsplit("/", 1)[-1],
+                    "href": href,
+                    "description": r.text(_q("c:calendar-description")),
+                    "color": r.text(_q("ical:calendar-color")),
+                    "components": comps or ["VEVENT", "VTODO"],
+                }
+            )
         # Nextcloud's default calendar is "personal"; put it first so it's the default.
         cals.sort(key=lambda c: (c["id"] != "personal", c["name"].lower()))
         return cals
@@ -115,8 +129,9 @@ class CalendarClient:
             cals = [c for c in cals if component in c["components"]] or cals
         return find_collection(cals, ref, "calendar")
 
-    def _query(self, href: str, component: str, start: dt.datetime | None = None,
-               end: dt.datetime | None = None) -> list[tuple[str, str | None, icalendar.Calendar]]:
+    def _query(
+        self, href: str, component: str, start: dt.datetime | None = None, end: dt.datetime | None = None
+    ) -> list[tuple[str, str | None, icalendar.Calendar]]:
         root = ET.Element(_q("c:calendar-query"))
         prop = ET.SubElement(root, _q("d:prop"))
         ET.SubElement(prop, _q("d:getetag"))
@@ -125,21 +140,22 @@ class CalendarClient:
         vcal = ET.SubElement(f, _q("c:comp-filter"), name="VCALENDAR")
         comp = ET.SubElement(vcal, _q("c:comp-filter"), name=component)
         if start or end:
-            attrs = {}
+            attrs: dict[str, str] = {}
             if start:
                 attrs["start"] = _utc_stamp(start)
             if end:
                 attrs["end"] = _utc_stamp(end)
-            ET.SubElement(comp, _q("c:time-range"), **attrs)
+            ET.SubElement(comp, _q("c:time-range"), attrs)
         out = []
-        for r in self.dav.report(href, ET.tostring(root, xml_declaration=True, encoding="utf-8")):
+        for r in self.dav.report(href, xml_bytes(root)):
             data = r.text(_q("c:calendar-data"))
             if not data:
                 continue
             try:
                 out.append((r.href, r.text(_q("d:getetag")), icalendar.Calendar.from_ical(data)))
-            except Exception:
-                continue  # skip unparsable objects rather than failing the whole listing
+            except Exception as e:  # skip unparsable objects rather than failing the whole listing
+                log.warning("Skipping unparsable calendar object %s: %s", r.href, e)
+                continue
         return out
 
     def _load(self, href: str) -> tuple[icalendar.Calendar, str | None]:
@@ -148,7 +164,7 @@ class CalendarClient:
 
     @staticmethod
     def _master(cal: icalendar.Calendar, component: str) -> icalendar.cal.Component:
-        comps = [c for c in cal.walk(component)]
+        comps = list(cal.walk(component))
         if not comps:
             raise DAVError(f"No {component} in this calendar object")
         for c in comps:
@@ -187,18 +203,22 @@ class CalendarClient:
         if detail:
             d["description"] = _text(ev, "DESCRIPTION")
             if ev.get("RRULE") is not None:
-                d["rrule"] = ev["RRULE"].to_ical().decode()
+                rule = ev["RRULE"].to_ical()
+                d["rrule"] = rule.decode() if isinstance(rule, bytes) else str(rule)
             org = ev.get("ORGANIZER")
             if org is not None:
                 d["organizer"] = str(org).removeprefix("mailto:").removeprefix("MAILTO:")
             atts = ev.get("ATTENDEE")
             if atts is not None:
                 atts = atts if isinstance(atts, list) else [atts]
-                d["attendees"] = [{
-                    "email": str(a).split(":", 1)[-1],
-                    "name": a.params.get("CN"),
-                    "status": a.params.get("PARTSTAT"),
-                } for a in atts]
+                d["attendees"] = [
+                    {
+                        "email": str(a).split(":", 1)[-1],
+                        "name": a.params.get("CN"),
+                        "status": a.params.get("PARTSTAT"),
+                    }
+                    for a in atts
+                ]
             alarms = [a for a in ev.subcomponents if a.name == "VALARM"]
             if alarms:
                 d["reminders"] = [str(_val(a, "TRIGGER")) for a in alarms]
@@ -206,8 +226,9 @@ class CalendarClient:
                 d["url"] = str(ev["URL"])
         return d
 
-    def list_events(self, start: str, end: str, calendar: str | None = None, query: str | None = None,
-                    limit: int = 200) -> list[dict[str, Any]]:
+    def list_events(
+        self, start: str, end: str, calendar: str | None = None, query: str | None = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
         s = _as_dt(parse_when(start, self.tz), self.tz)
         e = parse_when(end, self.tz)
         if not isinstance(e, dt.datetime):  # an end *date* is inclusive
@@ -229,18 +250,23 @@ class CalendarClient:
                     if ev.name != "VEVENT":
                         continue
                     d = self._event_dict(ev, href, c["name"], detail=False)
-                    if q and q not in " ".join(
-                            str(x or "") for x in (d["summary"], d["location"], _text(ev, "DESCRIPTION"))).lower():
+                    if (
+                        q
+                        and q
+                        not in " ".join(
+                            str(x or "") for x in (d["summary"], d["location"], _text(ev, "DESCRIPTION"))
+                        ).lower()
+                    ):
                         continue
                     d["_sort"] = _as_dt(_val(ev, "DTSTART"), self.tz) if _val(ev, "DTSTART") else s
                     out.append(d)
 
         def key(d: dict[str, Any]) -> dt.datetime:
-            k = d.pop("_sort")
+            k: dt.datetime = d.pop("_sort")
             return k if k.tzinfo else k.replace(tzinfo=_zone(self.tz))
 
         keys = [key(d) for d in out]
-        out = [d for _, d in sorted(zip(keys, out), key=lambda p: p[0])]
+        out = [d for _, d in sorted(zip(keys, out, strict=False), key=lambda p: p[0])]
         return out[:limit]
 
     def get_event(self, href: str) -> dict[str, Any]:
@@ -254,8 +280,9 @@ class CalendarClient:
         return d
 
     @staticmethod
-    def _set_times(ev: icalendar.cal.Component, start: dt.date | dt.datetime,
-                   end: dt.date | dt.datetime | None) -> None:
+    def _set_times(
+        ev: icalendar.cal.Component, start: dt.date | dt.datetime, end: dt.date | dt.datetime | None
+    ) -> None:
         for k in ("DTSTART", "DTEND", "DURATION"):
             ev.pop(k, None)
         all_day = not isinstance(start, dt.datetime)
@@ -283,16 +310,24 @@ class CalendarClient:
 
     @staticmethod
     def _serialise(cal: icalendar.Calendar) -> str:
-        try:
+        with contextlib.suppress(Exception):
             cal.add_missing_timezones()
-        except Exception:
-            pass
-        return cal.to_ical().decode("utf-8")
+        data: bytes = cal.to_ical()
+        return data.decode("utf-8")
 
-    def create_event(self, summary: str, start: str, end: str | None = None, calendar: str | None = None,
-                     location: str | None = None, description: str | None = None,
-                     rrule: str | None = None, reminder_minutes: list[int] | None = None,
-                     attendees: list[str] | None = None, timezone: str | None = None) -> dict[str, Any]:
+    def create_event(
+        self,
+        summary: str,
+        start: str,
+        end: str | None = None,
+        calendar: str | None = None,
+        location: str | None = None,
+        description: str | None = None,
+        rrule: str | None = None,
+        reminder_minutes: list[int] | None = None,
+        attendees: list[str] | None = None,
+        timezone: str | None = None,
+    ) -> dict[str, Any]:
         tz = timezone or self.tz
         c = self._calendar(calendar, "VEVENT")
         s = parse_when(start, tz)
@@ -319,8 +354,11 @@ class CalendarClient:
             me = self.dav.cfg.username
             ev.add("ORGANIZER", f"mailto:{me}")
             for a in attendees:
-                ev.add("ATTENDEE", f"mailto:{a}", parameters={"PARTSTAT": "NEEDS-ACTION", "RSVP": "TRUE",
-                                                               "ROLE": "REQ-PARTICIPANT"})
+                ev.add(
+                    "ATTENDEE",
+                    f"mailto:{a}",
+                    parameters={"PARTSTAT": "NEEDS-ACTION", "RSVP": "TRUE", "ROLE": "REQ-PARTICIPANT"},
+                )
         if reminder_minutes:
             self._set_alarms(ev, reminder_minutes)
         cal.add_component(ev)
@@ -328,10 +366,18 @@ class CalendarClient:
         self.dav.put(href, self._serialise(cal), ICS, create=True)
         return self.get_event(href)
 
-    def update_event(self, href: str, summary: str | None = None, start: str | None = None,
-                     end: str | None = None, location: str | None = None, description: str | None = None,
-                     rrule: str | None = None, reminder_minutes: list[int] | None = None,
-                     timezone: str | None = None) -> dict[str, Any]:
+    def update_event(
+        self,
+        href: str,
+        summary: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        location: str | None = None,
+        description: str | None = None,
+        rrule: str | None = None,
+        reminder_minutes: list[int] | None = None,
+        timezone: str | None = None,
+    ) -> dict[str, Any]:
         tz = timezone or self.tz
         cal, etag = self._load(href)
         ev = self._master(cal, "VEVENT")
@@ -385,11 +431,11 @@ class CalendarClient:
             "completed": status == "COMPLETED" or td.get("COMPLETED") is not None,
             "due": _fmt(_val(td, "DUE"), self.tz),
             "start": _fmt(_val(td, "DTSTART"), self.tz),
-            "priority": int(td["PRIORITY"]) if td.get("PRIORITY") is not None else None,
+            "priority": int(str(td["PRIORITY"])) if td.get("PRIORITY") is not None else None,
             "description": _text(td, "DESCRIPTION"),
         }
         if td.get("PERCENT-COMPLETE") is not None:
-            d["percent_complete"] = int(td["PERCENT-COMPLETE"])
+            d["percent_complete"] = int(str(td["PERCENT-COMPLETE"]))
         return {k: v for k, v in d.items() if v is not None}
 
     def list_tasks(self, calendar: str | None = None, include_completed: bool = False) -> list[dict[str, Any]]:
@@ -419,12 +465,23 @@ class CalendarClient:
         comps = ET.SubElement(prop, _q("c:supported-calendar-component-set"))
         ET.SubElement(comps, _q("c:comp"), name="VTODO")
         href = f"{self.dav.home('calendar')}{slug}/"
-        self.dav.request("MKCALENDAR", href, body=ET.tostring(root, xml_declaration=True, encoding="utf-8"),
-                         headers={"Content-Type": "application/xml; charset=utf-8"}, ok=(201,))
+        self.dav.request(
+            "MKCALENDAR",
+            href,
+            body=xml_bytes(root),
+            headers={"Content-Type": "application/xml; charset=utf-8"},
+            ok=(201,),
+        )
         return find_collection(self.list_calendars(), href, "calendar")
 
-    def create_task(self, summary: str, calendar: str | None = None, due: str | None = None,
-                    description: str | None = None, priority: int | None = None) -> dict[str, Any]:
+    def create_task(
+        self,
+        summary: str,
+        calendar: str | None = None,
+        due: str | None = None,
+        description: str | None = None,
+        priority: int | None = None,
+    ) -> dict[str, Any]:
         cals = self.list_calendars()
         lists = [c for c in cals if "VTODO" in c["components"]]
         if calendar:
@@ -455,9 +512,15 @@ class CalendarClient:
         self.dav.put(href, self._serialise(cal), ICS, create=True)
         return self._task_dict(td, href, c["name"])
 
-    def update_task(self, href: str, completed: bool | None = None, summary: str | None = None,
-                    due: str | None = None, description: str | None = None,
-                    priority: int | None = None) -> dict[str, Any]:
+    def update_task(
+        self,
+        href: str,
+        completed: bool | None = None,
+        summary: str | None = None,
+        due: str | None = None,
+        description: str | None = None,
+        priority: int | None = None,
+    ) -> dict[str, Any]:
         cal, etag = self._load(href)
         td = self._master(cal, "VTODO")
         now = dt.datetime.now(dt.timezone.utc)

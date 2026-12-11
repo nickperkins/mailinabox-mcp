@@ -72,7 +72,7 @@ class Config:
     json_response: bool
 
     @classmethod
-    def from_env(cls) -> "Config":
+    def from_env(cls) -> Config:
         _load_dotenv(Path(os.environ.get("MIAB_ENV_FILE", ".env")))
 
         def req(name: str) -> str:

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any
 
 import vobject
 
 from .dav import DAVClient, DAVError, _q, find_collection
+
+log = logging.getLogger(__name__)
 
 VCF = "text/vcard"
 
@@ -31,15 +34,20 @@ class ContactsClient:
     # ------------------------------------------------------------ address books
     def list_address_books(self) -> list[dict[str, Any]]:
         home = self.dav.home("addressbook")
-        books = []
-        for r in self.dav.propfind(home, ["d:resourcetype", "d:displayname", "card:addressbook-description"],
-                                   depth=1):
+        books: list[dict[str, Any]] = []
+        for r in self.dav.propfind(home, ["d:resourcetype", "d:displayname", "card:addressbook-description"], depth=1):
             if not r.has_resourcetype(_q("card:addressbook")):
                 continue
             href = r.href if r.href.endswith("/") else r.href + "/"
             bid = href.rstrip("/").rsplit("/", 1)[-1]
-            books.append({"id": bid, "name": r.text(_q("d:displayname")) or bid, "href": href,
-                          "description": r.text(_q("card:addressbook-description"))})
+            books.append(
+                {
+                    "id": bid,
+                    "name": r.text(_q("d:displayname")) or bid,
+                    "href": href,
+                    "description": r.text(_q("card:addressbook-description")),
+                }
+            )
         # Nextcloud's default address book is "contacts"; system books ("z-server-generated--system") last.
         books.sort(key=lambda b: (b["id"] != "contacts", b["id"].startswith("z-"), b["name"].lower()))
         return books
@@ -52,8 +60,11 @@ class ContactsClient:
 
     def _all_cards(self, book: dict[str, Any]) -> list[tuple[str, str | None, Any]]:
         listing = self.dav.propfind(book["href"], ["d:getetag", "d:resourcetype", "d:getcontenttype"], depth=1)
-        hrefs = [r.href for r in listing
-                 if r.href.rstrip("/") != book["href"].rstrip("/") and not r.has_resourcetype(_q("d:collection"))]
+        hrefs = [
+            r.href
+            for r in listing
+            if r.href.rstrip("/") != book["href"].rstrip("/") and not r.has_resourcetype(_q("d:collection"))
+        ]
         out = []
         for r in self.dav.multiget(book["href"], hrefs, "card:address-data"):
             data = r.text(_q("card:address-data"))
@@ -61,7 +72,8 @@ class ContactsClient:
                 continue
             try:
                 out.append((r.href, r.text(_q("d:getetag")), vobject.readOne(data)))
-            except Exception:
+            except Exception as e:  # skip unparsable cards rather than failing the whole listing
+                log.warning("Skipping unparsable vCard %s: %s", r.href, e)
                 continue
         return out
 
@@ -91,11 +103,16 @@ class ContactsClient:
         d["addresses"] = []
         for a in _lines(card, "adr"):
             v = a.value
-            d["addresses"].append({
-                "type": _types(a),
-                "street": v.street if isinstance(v.street, str) else " ".join(v.street),
-                "city": v.city, "region": v.region, "postcode": v.code, "country": v.country,
-            })
+            d["addresses"].append(
+                {
+                    "type": _types(a),
+                    "street": v.street if isinstance(v.street, str) else " ".join(v.street),
+                    "city": v.city,
+                    "region": v.region,
+                    "postcode": v.code,
+                    "country": v.country,
+                }
+            )
         if hasattr(card, "bday"):
             d["birthday"] = card.bday.value
         d["urls"] = [u.value for u in _lines(card, "url")]
@@ -105,8 +122,9 @@ class ContactsClient:
             d["uid"] = card.uid.value
         return {k: v for k, v in d.items() if v not in (None, "", [])} | {"href": href}
 
-    def search(self, query: str | None = None, address_book: str | None = None,
-               limit: int = 50) -> list[dict[str, Any]]:
+    def search(
+        self, query: str | None = None, address_book: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
         books = self.list_address_books()
         if address_book:
             books = [find_collection(books, address_book, "address book")]
@@ -117,9 +135,11 @@ class ContactsClient:
             for href, _etag, card in self._all_cards(b):
                 d = self._contact_dict(card, href, b["name"], detail=False)
                 if q:
-                    hay = " ".join([d["name"], d.get("organization", ""), d.get("title", "")]
-                                   + [e["email"] for e in d["emails"]]
-                                   + ([card.nickname.value] if hasattr(card, "nickname") else [])).lower()
+                    hay = " ".join(
+                        [d["name"], d.get("organization", ""), d.get("title", "")]
+                        + [e["email"] for e in d["emails"]]
+                        + ([card.nickname.value] if hasattr(card, "nickname") else [])
+                    ).lower()
                     phones = ["".join(ch for ch in p["number"] if ch.isdigit()) for p in d["phones"]]
                     if q not in hay and not (len(q_digits) >= 3 and any(q_digits in p for p in phones)):
                         continue
@@ -167,11 +187,12 @@ class ContactsClient:
             card.add("n").value = vobject.vcard.Name(family=parts[1] if len(parts) > 1 else "", given=parts[0])
 
         if f.get("emails") is not None:
-            replace("email", [(e, ["internet"]) if isinstance(e, str) else (e["email"], e.get("type") or [])
-                              for e in f["emails"]])
+            replace(
+                "email",
+                [(e, ["internet"]) if isinstance(e, str) else (e["email"], e.get("type") or []) for e in f["emails"]],
+            )
         if f.get("phones") is not None:
-            replace("tel", [(p, []) if isinstance(p, str) else (p["number"], p.get("type") or [])
-                            for p in f["phones"]])
+            replace("tel", [(p, []) if isinstance(p, str) else (p["number"], p.get("type") or []) for p in f["phones"]])
         if f.get("organization") is not None:
             for line in _lines(card, "org"):
                 card.remove(line)
@@ -188,9 +209,13 @@ class ContactsClient:
                 card.remove(line)
             for a in f["addresses"]:
                 line = card.add("adr")
-                line.value = vobject.vcard.Address(street=a.get("street", ""), city=a.get("city", ""),
-                                                   region=a.get("region", ""), code=a.get("postcode", ""),
-                                                   country=a.get("country", ""))
+                line.value = vobject.vcard.Address(
+                    street=a.get("street", ""),
+                    city=a.get("city", ""),
+                    region=a.get("region", ""),
+                    code=a.get("postcode", ""),
+                    country=a.get("country", ""),
+                )
                 if a.get("type"):
                     line.type_param = a["type"].upper() if isinstance(a["type"], str) else a["type"][0].upper()
 

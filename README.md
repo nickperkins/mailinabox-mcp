@@ -1,5 +1,7 @@
 # mailinabox-mcp
 
+[![CI](https://github.com/nickperkins/mailinabox-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/nickperkins/mailinabox-mcp/actions/workflows/ci.yml)
+
 An [MCP](https://modelcontextprotocol.io) server that gives an AI assistant access to one
 [Mail-in-a-Box](https://mailinabox.email) account:
 
@@ -55,7 +57,7 @@ Safety switches:
 This is the simplest setup: the server runs on your own machine and connects to the box over the network.
 
 ```sh
-git clone <this repo> mailinabox-mcp && cd mailinabox-mcp
+git clone https://github.com/nickperkins/mailinabox-mcp && cd mailinabox-mcp
 uv sync                     # or: python3 -m venv .venv && .venv/bin/pip install .
 cp .env.example .env && $EDITOR .env
 ```
@@ -92,7 +94,7 @@ Ubuntu 22.04's Python 3.10 is enough:
 ```sh
 sudo apt install -y python3-venv git
 sudo useradd --system --home /opt/mailinabox-mcp --shell /usr/sbin/nologin mailinabox-mcp
-sudo git clone <this repo> /opt/mailinabox-mcp
+sudo git clone https://github.com/nickperkins/mailinabox-mcp /opt/mailinabox-mcp
 cd /opt/mailinabox-mcp
 sudo python3 -m venv .venv && sudo .venv/bin/pip install .
 ```
@@ -173,13 +175,21 @@ docker run -d --name mailinabox-mcp --restart unless-stopped \
 
 ```sh
 uv sync
-uv run pytest                      # unit + HTTP transport tests
+uv run ruff check . && uv run ruff format --check . && uv run mypy   # lint, format, strict types
+uv run pytest                                                        # unit + HTTP transport tests
 ```
 
 `tests/test_integration.py` drives every tool through the MCP protocol against real servers. It is skipped
-unless `MIAB_INTEGRATION=1` is set. It sends mail to the account itself, and it creates and then deletes its own
-events, tasks, contacts and a test folder, so point it at a test account. It was developed against Dovecot
-2.3 (configured like Mail-in-a-Box), Nextcloud 35, and the nginx proxy block that `custom.yaml` generates.
+unless `MIAB_INTEGRATION=1` is set. `tests/integration/setup.sh` starts throwaway servers configured like
+Mail-in-a-Box: Dovecot, and Nextcloud 27 in Docker. `tests/integration/smtp_server.py` provides SMTP. See
+[AGENTS.md](AGENTS.md) for the exact steps. The test can also be pointed at a real box, but use a test account:
+it sends mail to itself, and it creates and then deletes its own folder, events, tasks and contacts.
 
-Layout: `config.py` (env), `mail.py` (IMAP/SMTP), `dav.py` (WebDAV discovery and requests),
-`calendars.py` (CalDAV events and tasks), `contacts.py` (CardDAV), `server.py` (MCP tools, HTTP auth, entry point).
+On every push and pull request, CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs:
+
+- lint, format and type checks
+- the tests on Python 3.10–3.13
+- the integration test against Nextcloud 27 (what Mail-in-a-Box installs) and the latest stable Nextcloud
+- a Docker build and smoke test
+
+Contributor and agent conventions are in [AGENTS.md](AGENTS.md).

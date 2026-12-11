@@ -13,9 +13,10 @@ import imaplib
 import re
 import smtplib
 import ssl
-from email.message import EmailMessage
+from collections.abc import Iterator
+from email.message import EmailMessage, Message
 from html.parser import HTMLParser
-from typing import Any, Iterator
+from typing import Any, ClassVar
 
 from .config import Config
 
@@ -73,7 +74,9 @@ def _mbox(name: str) -> str:
 class _HTMLText(HTMLParser):
     """Very small HTML -> text converter, good enough for reading mail."""
 
-    BLOCK = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "hr"}
+    BLOCK: ClassVar[frozenset[str]] = frozenset(
+        {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "hr"}
+    )
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -119,6 +122,12 @@ def html_to_text(s: str) -> str:
         return p.text()
     except Exception:
         return html.unescape(re.sub(r"<[^>]+>", " ", s))
+
+
+def _payload_bytes(part: Message) -> bytes:
+    """Decoded body of a non-multipart part (b"" if there is none)."""
+    data = part.get_payload(decode=True)
+    return data if isinstance(data, bytes) else b""
 
 
 def _imap_date(d: str) -> str:
@@ -214,7 +223,7 @@ class MailClient:
         with self.imap() as conn:
             typ, data = conn.list()
             _check(typ, data, "LIST")
-            folders = []
+            folders: list[dict[str, Any]] = []
             for line in data:
                 if isinstance(line, tuple):  # literal folder name
                     meta, name_b = line
@@ -288,7 +297,8 @@ class MailClient:
             if utf8_term:
                 # imaplib appends the literal at the end of the command, so the
                 # non-ASCII term goes last.
-                conn.literal = utf8_term[1].encode()
+                # typeshed declares `literal` as str, but imaplib sends bytes literals as-is.
+                conn.literal = utf8_term[1].encode()  # type: ignore[assignment]
                 typ, data = conn.uid("SEARCH", "CHARSET", "UTF-8", *ascii_terms, utf8_term[0])
             else:
                 typ, data = conn.uid("SEARCH", *(ascii_terms or ["ALL"]))
@@ -340,8 +350,9 @@ class MailClient:
                 return item[1], _parse_flags(item[0])
         raise MailError(f"Message UID {uid} not found")
 
-    def get_message(self, folder: str, uid: int, mark_read: bool = False, max_chars: int = 20000,
-                    prefer_html: bool = False) -> dict[str, Any]:
+    def get_message(
+        self, folder: str, uid: int, mark_read: bool = False, max_chars: int = 20000, prefer_html: bool = False
+    ) -> dict[str, Any]:
         with self.imap() as conn:
             self._select(conn, folder, readonly=not mark_read)
             raw, flags = self._fetch_raw(conn, uid)
@@ -351,8 +362,12 @@ class MailClient:
         body, body_format = self._body_text(msg, prefer_html)
         truncated = len(body) > max_chars
         attachments = [
-            {"index": i, "filename": p.get_filename() or "", "content_type": p.get_content_type(),
-             "size": len(p.get_payload(decode=True) or b"")}
+            {
+                "index": i,
+                "filename": p.get_filename() or "",
+                "content_type": p.get_content_type(),
+                "size": len(_payload_bytes(p)),
+            }
             for i, p in enumerate(self._attachments(msg))
         ]
         return {
@@ -380,8 +395,7 @@ class MailClient:
         try:
             content = part.get_content()
         except Exception:
-            payload = part.get_payload(decode=True) or b""
-            content = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+            content = _payload_bytes(part).decode(part.get_content_charset() or "utf-8", errors="replace")
         if part.get_content_subtype() == "html":
             return (content, "html") if prefer_html else (html_to_text(content), "text (converted from html)")
         return content, "text"
@@ -399,13 +413,16 @@ class MailClient:
         if not 0 <= index < len(atts):
             raise MailError(f"Message has {len(atts)} attachment(s); index {index} is out of range")
         p = atts[index]
-        data = p.get_payload(decode=True) or b""
-        return {"filename": p.get_filename() or "", "content_type": p.get_content_type(),
-                "charset": p.get_content_charset(), "size": len(data)}, data
+        data = _payload_bytes(p)
+        return {
+            "filename": p.get_filename() or "",
+            "content_type": p.get_content_type(),
+            "charset": p.get_content_charset(),
+            "size": len(data),
+        }, data
 
     # --------------------------------------------------------------- organise
-    def set_flags(self, folder: str, uids: list[int], read: bool | None = None,
-                  flagged: bool | None = None) -> None:
+    def set_flags(self, folder: str, uids: list[int], read: bool | None = None, flagged: bool | None = None) -> None:
         if not uids:
             raise MailError("No UIDs given")
         with self.imap() as conn:
@@ -454,8 +471,9 @@ class MailClient:
 
     # ------------------------------------------------------------------- send
     def _from(self) -> str:
-        return email.utils.formataddr((self.cfg.from_name, self.cfg.username)) if self.cfg.from_name \
-            else self.cfg.username
+        return (
+            email.utils.formataddr((self.cfg.from_name, self.cfg.username)) if self.cfg.from_name else self.cfg.username
+        )
 
     def build_message(
         self,
@@ -482,7 +500,7 @@ class MailClient:
             if orig_id:
                 msg["In-Reply-To"] = orig_id
                 refs = str(orig["References"] or "").split()
-                msg["References"] = " ".join(refs + [orig_id])
+                msg["References"] = " ".join([*refs, orig_id])
             if not subject:
                 s = str(orig["Subject"] or "")
                 subject = s if s.lower().startswith("re:") else f"Re: {s}"
@@ -515,18 +533,19 @@ class MailClient:
             except Exception as e:
                 raise MailError(f"Attachment {att.get('filename')!r}: content_base64 is not valid base64") from e
             maintype, _, subtype = (att.get("content_type") or "application/octet-stream").partition("/")
-            msg.add_attachment(data, maintype=maintype, subtype=subtype or "octet-stream",
-                               filename=att.get("filename") or "attachment")
+            msg.add_attachment(
+                data, maintype=maintype, subtype=subtype or "octet-stream", filename=att.get("filename") or "attachment"
+            )
         return msg, bcc
 
     def send(self, msg: EmailMessage, bcc: list[str], save_copy: bool = True) -> dict[str, Any]:
         c = self.cfg
-        recipients = [a for _, a in email.utils.getaddresses(
-            [str(msg.get("To", "")), str(msg.get("Cc", "")), *bcc]) if a]
+        recipients = [
+            a for _, a in email.utils.getaddresses([str(msg.get("To", "")), str(msg.get("Cc", "")), *bcc]) if a
+        ]
         try:
             if c.smtp_security == "ssl":
-                smtp: smtplib.SMTP = smtplib.SMTP_SSL(c.smtp_host, c.smtp_port, context=self._ssl(),
-                                                      timeout=c.timeout)
+                smtp: smtplib.SMTP = smtplib.SMTP_SSL(c.smtp_host, c.smtp_port, context=self._ssl(), timeout=c.timeout)
             else:
                 smtp = smtplib.SMTP(c.smtp_host, c.smtp_port, timeout=c.timeout)
                 smtp.starttls(context=self._ssl())
@@ -545,11 +564,17 @@ class MailClient:
                 saved = c.sent_folder
             except MailError as e:
                 saved = f"not saved: {e}"
-        return {"message_id": str(msg["Message-ID"]), "recipients": recipients,
-                "refused": {k: str(v) for k, v in refused.items()}, "saved_to": saved}
+        return {
+            "message_id": str(msg["Message-ID"]),
+            "recipients": recipients,
+            "refused": {k: str(v) for k, v in refused.items()},
+            "saved_to": saved,
+        }
 
     def append(self, folder: str, msg: EmailMessage, flags: str) -> None:
         with self.imap() as conn:
             data = msg.as_bytes(policy=email.policy.SMTP)
-            _check(*conn.append(_mbox(folder), flags, imaplib.Time2Internaldate(dt.datetime.now().astimezone()),
-                                data), f"Save to {folder!r}")
+            _check(
+                *conn.append(_mbox(folder), flags, imaplib.Time2Internaldate(dt.datetime.now().astimezone()), data),
+                f"Save to {folder!r}",
+            )

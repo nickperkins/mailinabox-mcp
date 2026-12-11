@@ -7,15 +7,22 @@ https://<box>/cloud/remote.php/dav/. Discovery follows RFC 6764/4791/6352
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import threading
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Iterable
+from typing import Any, cast
 from urllib.parse import quote, unquote, urlsplit
 
+import defusedxml.ElementTree as SafeET
 import httpx
+from defusedxml import DefusedXmlException
 
 from .config import Config
+
+log = logging.getLogger(__name__)
 
 NS = {
     "d": "DAV:",
@@ -52,12 +59,17 @@ def _q(tag: str) -> str:
     return f"{{{NS[prefix]}}}{local}"
 
 
+def xml_bytes(root: ET.Element) -> bytes:
+    """Serialise an element tree as a UTF-8 XML document."""
+    return cast(bytes, ET.tostring(root, xml_declaration=True, encoding="utf-8"))
+
+
 def _propfind_body(props: Iterable[str]) -> bytes:
     root = ET.Element(_q("d:propfind"))
     prop = ET.SubElement(root, _q("d:prop"))
     for p in props:
         ET.SubElement(prop, _q(p))
-    return ET.tostring(root, xml_declaration=True, encoding="utf-8")
+    return xml_bytes(root)
 
 
 class DAVClient:
@@ -87,8 +99,15 @@ class DAVClient:
     def path(href: str) -> str:
         return unquote(urlsplit(href).path) if href.startswith(("http://", "https://")) else unquote(href)
 
-    def request(self, method: str, href: str, *, body: bytes | str | None = None,
-                headers: dict[str, str] | None = None, ok: tuple[int, ...] = (200, 201, 204, 207)) -> httpx.Response:
+    def request(
+        self,
+        method: str,
+        href: str,
+        *,
+        body: bytes | str | None = None,
+        headers: dict[str, str] | None = None,
+        ok: tuple[int, ...] = (200, 201, 204, 207),
+    ) -> httpx.Response:
         try:
             r = self._client.request(method, self.url(href), content=body, headers=headers or {})
         except httpx.HTTPError as e:
@@ -96,16 +115,18 @@ class DAVClient:
         if r.status_code == 401:
             raise DAVError("DAV authentication failed (check MIAB_USER / MIAB_PASSWORD)")
         if r.status_code == 412:
-            raise DAVError("The item was changed on the server since it was read (precondition failed); "
-                           "fetch it again and retry")
+            raise DAVError(
+                "The item was changed on the server since it was read (precondition failed); fetch it again and retry"
+            )
         if r.status_code not in ok:
             raise DAVError(f"{method} {self.path(href)} returned HTTP {r.status_code}: {r.text[:300]}")
         return r
 
     def _multistatus(self, r: httpx.Response) -> list[DAVResponse]:
         try:
-            root = ET.fromstring(r.content)
-        except ET.ParseError as e:
+            # Parse server XML with defusedxml (no entity expansion / external entities).
+            root = SafeET.fromstring(r.content)
+        except (ET.ParseError, DefusedXmlException) as e:
             raise DAVError(f"Invalid XML from server: {e}") from e
         out = []
         for resp in root.findall("d:response", NS):
@@ -115,10 +136,8 @@ class DAVClient:
             item = DAVResponse(href=self.path(href_el.text.strip()))
             st = resp.find("d:status", NS)
             if st is not None and st.text:
-                try:
+                with contextlib.suppress(IndexError, ValueError):
                     item.status = int(st.text.split()[1])
-                except (IndexError, ValueError):
-                    pass
             for ps in resp.findall("d:propstat", NS):
                 status = ps.find("d:status", NS)
                 if status is not None and status.text and " 200 " not in status.text + " ":
@@ -132,27 +151,35 @@ class DAVClient:
         return out
 
     def propfind(self, href: str, props: Iterable[str], depth: int = 0) -> list[DAVResponse]:
-        r = self.request("PROPFIND", href, body=_propfind_body(props),
-                         headers={"Depth": str(depth), "Content-Type": "application/xml; charset=utf-8"})
+        r = self.request(
+            "PROPFIND",
+            href,
+            body=_propfind_body(props),
+            headers={"Depth": str(depth), "Content-Type": "application/xml; charset=utf-8"},
+        )
         return self._multistatus(r)
 
     def report(self, href: str, body: bytes, depth: int = 1) -> list[DAVResponse]:
-        r = self.request("REPORT", href, body=body,
-                         headers={"Depth": str(depth), "Content-Type": "application/xml; charset=utf-8"})
+        r = self.request(
+            "REPORT", href, body=body, headers={"Depth": str(depth), "Content-Type": "application/xml; charset=utf-8"}
+        )
         return self._multistatus(r)
 
     def get(self, href: str) -> tuple[str, str | None]:
         r = self.request("GET", href, ok=(200,))
         return r.text, r.headers.get("ETag")
 
-    def put(self, href: str, data: str, content_type: str, *, etag: str | None = None, create: bool = False) -> str | None:
+    def put(
+        self, href: str, data: str, content_type: str, *, etag: str | None = None, create: bool = False
+    ) -> str | None:
         headers = {"Content-Type": f"{content_type}; charset=utf-8"}
         if create:
             headers["If-None-Match"] = "*"
         elif etag:
             headers["If-Match"] = etag
         r = self.request("PUT", href, body=data.encode("utf-8"), headers=headers, ok=(200, 201, 204))
-        return r.headers.get("ETag")
+        new_etag: str | None = r.headers.get("ETag")
+        return new_etag
 
     def delete(self, href: str, etag: str | None = None) -> None:
         self.request("DELETE", href, headers={"If-Match": etag} if etag else None, ok=(200, 204))
@@ -171,11 +198,10 @@ class DAVClient:
         with self._lock:
             if self._principal is None:
                 p = None
-                try:
-                    p = self._first_href(self.propfind(self.base, ["d:current-user-principal"]),
-                                         _q("d:current-user-principal"))
-                except DAVError:
-                    pass
+                with contextlib.suppress(DAVError):
+                    p = self._first_href(
+                        self.propfind(self.base, ["d:current-user-principal"]), _q("d:current-user-principal")
+                    )
                 self._principal = p or self.path(f"{self.base}principals/users/{self.cfg.username}/")
             return self._principal
 
@@ -186,12 +212,12 @@ class DAVClient:
                 return self._homes[kind]
         prop = "c:calendar-home-set" if kind == "calendar" else "card:addressbook-home-set"
         h = None
-        try:
+        with contextlib.suppress(DAVError):
             h = self._first_href(self.propfind(self.principal(), [prop]), _q(prop))
-        except DAVError:
-            pass
         if not h:  # Nextcloud layout
-            sub = f"calendars/{self.cfg.username}/" if kind == "calendar" else f"addressbooks/users/{self.cfg.username}/"
+            sub = (
+                f"calendars/{self.cfg.username}/" if kind == "calendar" else f"addressbooks/users/{self.cfg.username}/"
+            )
             h = self.path(self.base + sub)
         with self._lock:
             self._homes[kind] = h
@@ -208,11 +234,11 @@ class DAVClient:
             ET.SubElement(prop, _q(data_prop))
             for h in hrefs[i : i + 100]:
                 ET.SubElement(root, _q("d:href")).text = quote(h, safe="/@:+,;=~")
-            out += self.report(collection, ET.tostring(root, xml_declaration=True, encoding="utf-8"))
+            out += self.report(collection, xml_bytes(root))
         return out
 
 
-def find_collection(collections: list[dict], ref: str | None, kind: str) -> dict:
+def find_collection(collections: list[dict[str, Any]], ref: str | None, kind: str) -> dict[str, Any]:
     """Resolve a calendar / address book by display name, id (last path segment) or href."""
     if not collections:
         raise DAVError(f"No {kind}s found for this account")

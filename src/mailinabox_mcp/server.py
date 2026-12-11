@@ -7,7 +7,9 @@ import functools
 import hmac
 import logging
 import os
-from typing import Any, Callable, Literal, TypeVar
+from collections.abc import Callable
+from email.message import EmailMessage
+from typing import Any, TypeVar
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -158,12 +160,14 @@ def build_server(cfg: Config) -> MCPServer:
             limit: Max results (1-200).
             offset: Skip this many results, for paging.
         """
-        return mail.search(folder, text, from_address, to_address, subject, since, before,
-                           unread_only, flagged_only, limit, offset)
+        return mail.search(
+            folder, text, from_address, to_address, subject, since, before, unread_only, flagged_only, limit, offset
+        )
 
     @tool(READ)
-    def read_email(folder: str, uid: int, mark_as_read: bool = False, max_chars: int = 20000,
-                   raw_html: bool = False) -> dict[str, Any]:
+    def read_email(
+        folder: str, uid: int, mark_as_read: bool = False, max_chars: int = 20000, raw_html: bool = False
+    ) -> dict[str, Any]:
         """Read one email: headers, body text and a list of attachments.
 
         Args:
@@ -189,8 +193,9 @@ def build_server(cfg: Config) -> MCPServer:
             raise ToolError(str(e)) from e
         limit = int(os.environ.get("MIAB_MAX_ATTACHMENT_BYTES", str(10 * 1024 * 1024)))
         if len(data) > limit:
-            raise ToolError(f"Attachment is {len(data)} bytes, above the {limit}-byte limit "
-                            "(MIAB_MAX_ATTACHMENT_BYTES)")
+            raise ToolError(
+                f"Attachment is {len(data)} bytes, above the {limit}-byte limit (MIAB_MAX_ATTACHMENT_BYTES)"
+            )
         ctype = meta["content_type"]
         header = TextContent(type="text", text=f"{meta['filename'] or 'attachment'} ({ctype}, {len(data)} bytes)")
         if ctype.startswith("text/") or ctype in ("application/json", "application/xml", "text/calendar"):
@@ -199,12 +204,13 @@ def build_server(cfg: Config) -> MCPServer:
         if ctype.startswith("image/"):
             return [header, ImageContent(type="image", data=b64, mime_type=ctype)]
         uri = f"imap://{cfg.username}@{cfg.imap_host}/{folder};UID={uid};SECTION={index}"
-        return [header, EmbeddedResource(type="resource",
-                                         resource=BlobResourceContents(uri=uri, mime_type=ctype, blob=b64))]
+        return [
+            header,
+            EmbeddedResource(type="resource", resource=BlobResourceContents(uri=uri, mime_type=ctype, blob=b64)),
+        ]
 
     @tool(WRITE, write=True)
-    def mark_emails(folder: str, uids: list[int], read: bool | None = None,
-                    flagged: bool | None = None) -> str:
+    def mark_emails(folder: str, uids: list[int], read: bool | None = None, flagged: bool | None = None) -> str:
         """Mark emails as read/unread and/or flagged/unflagged.
 
         Args:
@@ -236,13 +242,33 @@ def build_server(cfg: Config) -> MCPServer:
         mail.create_folder(name)
         return f"Created folder {name}"
 
-    def _compose(to: list[str] | None, subject: str, body: str, cc: list[str] | None, bcc: list[str] | None,
-                 html_body: str | None, reply_to_folder: str | None, reply_to_uid: int | None, reply_all: bool,
-                 attachments: list[OutgoingAttachment] | None):
-        return mail.build_message(to or [], subject, body, cc, bcc, html_body, reply_to_folder, reply_to_uid,
-                                  reply_all, [a.model_dump() for a in attachments or []])
+    def _compose(
+        to: list[str] | None,
+        subject: str,
+        body: str,
+        cc: list[str] | None,
+        bcc: list[str] | None,
+        html_body: str | None,
+        reply_to_folder: str | None,
+        reply_to_uid: int | None,
+        reply_all: bool,
+        attachments: list[OutgoingAttachment] | None,
+    ) -> tuple[EmailMessage, list[str]]:
+        return mail.build_message(
+            to or [],
+            subject,
+            body,
+            cc,
+            bcc,
+            html_body,
+            reply_to_folder,
+            reply_to_uid,
+            reply_all,
+            [a.model_dump() for a in attachments or []],
+        )
 
     if cfg.allow_send:
+
         @tool(SEND, write=True)
         def send_email(
             body: str,
@@ -273,8 +299,9 @@ def build_server(cfg: Config) -> MCPServer:
                 reply_all: Reply to all original recipients.
                 attachments: Files to attach.
             """
-            msg, bcc_list = _compose(to, subject, body, cc, bcc, html_body, reply_to_folder, reply_to_uid,
-                                     reply_all, attachments)
+            msg, bcc_list = _compose(
+                to, subject, body, cc, bcc, html_body, reply_to_folder, reply_to_uid, reply_all, attachments
+            )
             return mail.send(msg, bcc_list)
 
     @tool(WRITE, write=True)
@@ -294,8 +321,9 @@ def build_server(cfg: Config) -> MCPServer:
 
         Takes the same arguments as send_email (including replying to a message).
         """
-        msg, bcc_list = _compose(to, subject, body, cc, bcc, html_body, reply_to_folder, reply_to_uid,
-                                 reply_all, attachments)
+        msg, bcc_list = _compose(
+            to, subject, body, cc, bcc, html_body, reply_to_folder, reply_to_uid, reply_all, attachments
+        )
         if bcc_list:
             msg["Bcc"] = ", ".join(bcc_list)
         drafts = os.environ.get("MIAB_DRAFTS_FOLDER", "Drafts")
@@ -309,8 +337,9 @@ def build_server(cfg: Config) -> MCPServer:
         return cal.list_calendars()
 
     @tool(READ)
-    def list_events(start: str, end: str, calendar: str | None = None, query: str | None = None,
-                    limit: int = 200) -> list[dict[str, Any]]:
+    def list_events(
+        start: str, end: str, calendar: str | None = None, query: str | None = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
         """List events between two dates across all calendars (or one), with recurring events expanded.
 
         Args:
@@ -355,8 +384,9 @@ def build_server(cfg: Config) -> MCPServer:
             attendees: Email addresses to invite. Nextcloud may email them an invitation.
             timezone: IANA timezone for times without an offset (default: server timezone).
         """
-        return cal.create_event(summary, start, end, calendar, location, description, recurrence_rule,
-                                reminder_minutes, attendees, timezone)
+        return cal.create_event(
+            summary, start, end, calendar, location, description, recurrence_rule, reminder_minutes, attendees, timezone
+        )
 
     @tool(WRITE, write=True)
     def update_event(
@@ -374,8 +404,9 @@ def build_server(cfg: Config) -> MCPServer:
         recurrence_rule, and [] to remove reminders. Moving only `start` keeps the duration.
         For a recurring event this changes the whole series.
         """
-        return cal.update_event(href, summary, start, end, location, description, recurrence_rule,
-                                reminder_minutes, timezone)
+        return cal.update_event(
+            href, summary, start, end, location, description, recurrence_rule, reminder_minutes, timezone
+        )
 
     @tool(DESTRUCTIVE, write=True)
     def delete_event(href: str) -> str:
@@ -390,15 +421,25 @@ def build_server(cfg: Config) -> MCPServer:
         return cal.list_tasks(calendar, include_completed)
 
     @tool(WRITE, write=True)
-    def create_task(summary: str, due: str | None = None, description: str | None = None,
-                    priority: int | None = None, calendar: str | None = None) -> dict[str, Any]:
+    def create_task(
+        summary: str,
+        due: str | None = None,
+        description: str | None = None,
+        priority: int | None = None,
+        calendar: str | None = None,
+    ) -> dict[str, Any]:
         """Create a task. priority: 1 (highest) to 9 (lowest)."""
         return cal.create_task(summary, calendar, due, description, priority)
 
     @tool(WRITE, write=True)
-    def update_task(href: str, completed: bool | None = None, summary: str | None = None,
-                    due: str | None = None, description: str | None = None,
-                    priority: int | None = None) -> dict[str, Any]:
+    def update_task(
+        href: str,
+        completed: bool | None = None,
+        summary: str | None = None,
+        due: str | None = None,
+        description: str | None = None,
+        priority: int | None = None,
+    ) -> dict[str, Any]:
         """Update a task or mark it completed/not completed. Pass due="" to clear the due date."""
         return cal.update_task(href, completed, summary, due, description, priority)
 
@@ -415,8 +456,9 @@ def build_server(cfg: Config) -> MCPServer:
         return contacts.list_address_books()
 
     @tool(READ)
-    def search_contacts(query: str | None = None, address_book: str | None = None,
-                        limit: int = 50) -> list[dict[str, Any]]:
+    def search_contacts(
+        query: str | None = None, address_book: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
         """Find contacts by name, email, organisation, nickname or phone number. Omit query to list all."""
         return contacts.search(query, address_book, limit)
 
@@ -442,10 +484,22 @@ def build_server(cfg: Config) -> MCPServer:
     ) -> dict[str, Any]:
         """Create a contact. `name` is the display name; it is derived from given/family name if omitted.
         birthday is YYYY-MM-DD."""
-        return contacts.create(_contact_fields(
-            name=name, given_name=given_name, family_name=family_name, emails=emails, phones=phones,
-            organization=organization, title=title, addresses=addresses, birthday=birthday,
-            nickname=nickname, note=note), address_book)
+        return contacts.create(
+            _contact_fields(
+                name=name,
+                given_name=given_name,
+                family_name=family_name,
+                emails=emails,
+                phones=phones,
+                organization=organization,
+                title=title,
+                addresses=addresses,
+                birthday=birthday,
+                nickname=nickname,
+                note=note,
+            ),
+            address_book,
+        )
 
     @tool(WRITE, write=True)
     def update_contact(
@@ -464,10 +518,22 @@ def build_server(cfg: Config) -> MCPServer:
     ) -> dict[str, Any]:
         """Update a contact. Only fields given are changed. Lists (emails, phones, addresses) replace the
         existing list entirely, so include existing entries you want to keep. Pass "" to clear a text field."""
-        return contacts.update(href, _contact_fields(
-            name=name, given_name=given_name, family_name=family_name, emails=emails, phones=phones,
-            organization=organization, title=title, addresses=addresses, birthday=birthday,
-            nickname=nickname, note=note))
+        return contacts.update(
+            href,
+            _contact_fields(
+                name=name,
+                given_name=given_name,
+                family_name=family_name,
+                emails=emails,
+                phones=phones,
+                organization=organization,
+                title=title,
+                addresses=addresses,
+                birthday=birthday,
+                nickname=nickname,
+                note=note,
+            ),
+        )
 
     @tool(DESTRUCTIVE, write=True)
     def delete_contact(href: str) -> str:
@@ -493,9 +559,16 @@ class BearerAuth:
             auth = dict(scope.get("headers") or []).get(b"authorization", b"")
             scheme, _, supplied = auth.partition(b" ")
             if scheme.lower() != b"bearer" or not hmac.compare_digest(supplied.strip(), self.token):
-                await send({"type": "http.response.start", "status": 401,
-                            "headers": [(b"content-type", b"application/json"),
-                                        (b"www-authenticate", b'Bearer realm="mailinabox-mcp"')]})
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 401,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"www-authenticate", b'Bearer realm="mailinabox-mcp"'),
+                        ],
+                    }
+                )
                 await send({"type": "http.response.body", "body": b'{"error":"unauthorized"}'})
                 return
         await self.app(scope, receive, send)
@@ -505,7 +578,7 @@ def build_http_app(cfg: Config, mcp: MCPServer) -> Any:
     from starlette.requests import Request
     from starlette.responses import JSONResponse
 
-    @mcp.custom_route("/health", methods=["GET"])
+    @mcp.custom_route("/health", methods=["GET"])  # type: ignore[untyped-decorator]  # SDK decorator is untyped
     async def health(_: Request) -> JSONResponse:
         return JSONResponse({"status": "ok"})
 
@@ -513,7 +586,9 @@ def build_http_app(cfg: Config, mcp: MCPServer) -> Any:
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection="*" not in hosts,
         allowed_hosts=hosts,
-        allowed_origins=[f"https://{h}" for h in hosts if "*" not in h and not h.startswith(("127.", "localhost", "["))],
+        allowed_origins=[
+            f"https://{h}" for h in hosts if "*" not in h and not h.startswith(("127.", "localhost", "["))
+        ],
     )
     app = mcp.streamable_http_app(
         streamable_http_path=cfg.http_path,
@@ -526,8 +601,9 @@ def build_http_app(cfg: Config, mcp: MCPServer) -> Any:
 
 
 def main() -> None:
-    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
     cfg = Config.from_env()
     mcp = build_server(cfg)
     if cfg.transport == "stdio":
@@ -538,13 +614,27 @@ def main() -> None:
     if not cfg.auth_token and not (loopback and os.environ.get("MCP_ALLOW_NO_AUTH", "").lower() in ("1", "true")):
         raise SystemExit(
             "mailinabox-mcp: refusing to serve HTTP without MCP_AUTH_TOKEN. Generate one with "
-            "`openssl rand -hex 32`. (For loopback-only testing you may set MCP_ALLOW_NO_AUTH=true.)")
+            "`openssl rand -hex 32`. (For loopback-only testing you may set MCP_ALLOW_NO_AUTH=true.)"
+        )
     import uvicorn
 
-    log.info("Serving MCP for %s at http://%s:%s%s (read_only=%s, send=%s)", cfg.username, cfg.http_host,
-             cfg.http_port, cfg.http_path, cfg.read_only, cfg.allow_send)
-    uvicorn.run(build_http_app(cfg, mcp), host=cfg.http_host, port=cfg.http_port,
-                proxy_headers=True, forwarded_allow_ips="127.0.0.1", log_level="warning")
+    log.info(
+        "Serving MCP for %s at http://%s:%s%s (read_only=%s, send=%s)",
+        cfg.username,
+        cfg.http_host,
+        cfg.http_port,
+        cfg.http_path,
+        cfg.read_only,
+        cfg.allow_send,
+    )
+    uvicorn.run(
+        build_http_app(cfg, mcp),
+        host=cfg.http_host,
+        port=cfg.http_port,
+        proxy_headers=True,
+        forwarded_allow_ips="127.0.0.1",
+        log_level="warning",
+    )
 
 
 if __name__ == "__main__":
