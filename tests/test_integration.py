@@ -60,7 +60,9 @@ class Session:
 
 def _params(**env: str) -> StdioServerParameters:
     return StdioServerParameters(
-        command=sys.executable, args=["-m", "mailinabox_mcp.server"], env={**os.environ, "MCP_TRANSPORT": "stdio"}
+        command=sys.executable,
+        args=["-m", "mailinabox_mcp.server"],
+        env={**os.environ, "MCP_TRANSPORT": "stdio", **env},
     )
 
 
