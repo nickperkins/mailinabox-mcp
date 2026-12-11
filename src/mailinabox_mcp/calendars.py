@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import datetime as dt
 import logging
 import uuid
@@ -13,7 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import icalendar
 import recurring_ical_events
 
-from .dav import NS, DAVClient, DAVError, _q, find_collection, xml_bytes
+from .dav import NS, DAVClient, DAVError, _q, collection_name, find_collection, xml_bytes
 
 log = logging.getLogger(__name__)
 
@@ -239,40 +238,34 @@ class CalendarClient:
         if calendar:
             cals = [find_collection(cals, calendar, "calendar")]
         q = (query or "").lower()
-        out: list[dict[str, Any]] = []
+        found: list[tuple[dt.datetime, dict[str, Any]]] = []
         for c in cals:
             for href, _etag, ical in self._query(c["href"], "VEVENT", s, e):
                 try:
                     occurrences = recurring_ical_events.of(ical).between(s, e)
-                except Exception:
+                except Exception as ex:  # a malformed recurrence shouldn't hide the event itself
+                    log.warning("Could not expand recurrences of %s, listing it unexpanded: %s", href, ex)
                     occurrences = list(ical.walk("VEVENT"))
                 for ev in occurrences:
                     if ev.name != "VEVENT":
                         continue
                     d = self._event_dict(ev, href, c["name"], detail=False)
-                    if (
-                        q
-                        and q
-                        not in " ".join(
-                            str(x or "") for x in (d["summary"], d["location"], _text(ev, "DESCRIPTION"))
-                        ).lower()
-                    ):
+                    haystack = " ".join(str(x or "") for x in (d["summary"], d["location"], _text(ev, "DESCRIPTION")))
+                    if q and q not in haystack.lower():
                         continue
-                    d["_sort"] = _as_dt(_val(ev, "DTSTART"), self.tz) if _val(ev, "DTSTART") else s
-                    out.append(d)
+                    found.append((self._sort_key(ev, s), d))
+        found.sort(key=lambda pair: pair[0])
+        return [d for _, d in found[:limit]]
 
-        def key(d: dict[str, Any]) -> dt.datetime:
-            k: dt.datetime = d.pop("_sort")
-            return k if k.tzinfo else k.replace(tzinfo=_zone(self.tz))
-
-        keys = [key(d) for d in out]
-        out = [d for _, d in sorted(zip(keys, out, strict=False), key=lambda p: p[0])]
-        return out[:limit]
+    def _sort_key(self, ev: icalendar.cal.Component, fallback: dt.datetime) -> dt.datetime:
+        start = _val(ev, "DTSTART")
+        key = _as_dt(start, self.tz) if start else fallback
+        return key if key.tzinfo else key.replace(tzinfo=_zone(self.tz))
 
     def get_event(self, href: str) -> dict[str, Any]:
         cal, etag = self._load(href)
         ev = self._master(cal, "VEVENT")
-        d = self._event_dict(ev, href, href.rstrip("/").rsplit("/", 2)[-2], detail=True)
+        d = self._event_dict(ev, href, collection_name(self.list_calendars(), href), detail=True)
         exceptions = [c for c in cal.walk("VEVENT") if c is not ev and c.get("RECURRENCE-ID") is not None]
         if exceptions:
             d["modified_occurrences"] = [self._event_dict(x, href, d["calendar"], detail=False) for x in exceptions]
@@ -310,8 +303,10 @@ class CalendarClient:
 
     @staticmethod
     def _serialise(cal: icalendar.Calendar) -> str:
-        with contextlib.suppress(Exception):
+        try:
             cal.add_missing_timezones()
+        except Exception as e:  # best effort: the event is still valid with floating/UTC times
+            log.warning("Could not add VTIMEZONE definitions: %s", e)
         data: bytes = cal.to_ical()
         return data.decode("utf-8")
 
@@ -552,4 +547,4 @@ class CalendarClient:
         td.pop("LAST-MODIFIED", None)
         td.add("LAST-MODIFIED", now)
         self.dav.put(href, self._serialise(cal), ICS, etag=etag)
-        return self._task_dict(td, href, href.rstrip("/").rsplit("/", 2)[-2])
+        return self._task_dict(td, href, collection_name(self.list_calendars(), href))

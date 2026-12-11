@@ -67,8 +67,11 @@ uv run pytest -v tests/test_integration.py
   `href` path.
 - **XML.** Build requests with `xml.etree.ElementTree` and `xml_bytes()`. Parse server responses only with
   `defusedxml`.
-- **Writes to DAV** use ETags: `If-Match` on update, `If-None-Match: *` on create, so concurrent edits fail
-  loudly instead of being overwritten.
+- **Writes to DAV** use ETags: `If-Match` on update and delete, `If-None-Match: *` on create, so concurrent edits fail
+  loudly instead of being overwritten. `DAVClient.put` and `delete` refuse to run without one.
+- **DAV hrefs come from the model.** `DAVClient.url()` refuses any href outside the DAV root, because every request
+  carries the account's credentials. Don't build URLs another way.
+- **IMAP text from the model** goes through `_quote()`, which rejects line breaks. Never interpolate it into a command.
 - **Style.** Ruff with a 120-character line limit, and mypy `--strict` on `src/`. Don't silence a rule without a
   comment that says why.
 

@@ -10,19 +10,52 @@ import email.policy
 import email.utils
 import html
 import imaplib
+import logging
 import re
 import smtplib
 import ssl
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from email.message import EmailMessage, Message
 from html.parser import HTMLParser
 from typing import Any, ClassVar
 
+from pydantic import BaseModel, Field
+
 from .config import Config
+
+log = logging.getLogger(__name__)
+
+SEEN = "\\Seen"
+FLAGGED = "\\Flagged"
+DELETED = "\\Deleted"
+DRAFT = "\\Draft"
 
 
 class MailError(Exception):
     pass
+
+
+class OutgoingAttachment(BaseModel):
+    filename: str
+    content_base64: str = Field(description="File content, base64-encoded")
+    content_type: str = Field("application/octet-stream", description="MIME type, e.g. application/pdf")
+
+
+@dataclass
+class OutgoingMessage:
+    """What the caller wants to send or save as a draft (see MailClient.build_message)."""
+
+    body: str
+    to: list[str] = field(default_factory=list)
+    subject: str = ""
+    cc: list[str] = field(default_factory=list)
+    bcc: list[str] = field(default_factory=list)
+    html_body: str | None = None
+    reply_to_folder: str | None = None
+    reply_to_uid: int | None = None
+    reply_all: bool = False
+    attachments: list[OutgoingAttachment] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -60,7 +93,13 @@ def decode_folder(name: str) -> str:
     return re.sub(r"&([^-]*)-", repl, name)
 
 
+_LINE_BREAK = re.compile(r"[\r\n\x00]")
+
+
 def _quote(s: str) -> str:
+    """IMAP quoted string. CR/LF/NUL can't be quoted, and would let the text start a new IMAP command."""
+    if _LINE_BREAK.search(s):
+        raise MailError("Search text cannot contain line breaks or NUL characters")
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
@@ -120,7 +159,8 @@ def html_to_text(s: str) -> str:
         p.feed(s)
         p.close()
         return p.text()
-    except Exception:
+    except Exception as e:  # HTMLParser can choke on malformed markup; reading the mail matters more
+        log.warning("HTML to text conversion failed, stripping tags instead: %s", e)
         return html.unescape(re.sub(r"<[^>]+>", " ", s))
 
 
@@ -143,10 +183,22 @@ def _addr_list(value: str | None) -> list[str]:
     return [email.utils.formataddr((n, a)) if n else a for n, a in email.utils.getaddresses([value]) if a]
 
 
-def _decode_header(value: Any) -> str:
-    if value is None:
-        return ""
-    return str(value)
+def _header(msg: Message, name: str) -> str:
+    return str(msg[name] or "")
+
+
+def _uidset(uids: list[int]) -> str:
+    if not uids:
+        raise MailError("No UIDs given")
+    return ",".join(map(str, uids))
+
+
+def _expunge(conn: imaplib.IMAP4, uidset: str) -> None:
+    """Remove \\Deleted messages (only `uidset`, when the server supports UIDPLUS)."""
+    if "UIDPLUS" in getattr(conn, "capabilities", ()):
+        conn.uid("EXPUNGE", uidset)
+    else:
+        conn.expunge()
 
 
 def _parse_flags(meta: bytes) -> list[str]:
@@ -260,9 +312,10 @@ class MailClient:
     def search(
         self,
         folder: str = "INBOX",
+        *,
         text: str | None = None,
-        from_: str | None = None,
-        to: str | None = None,
+        from_address: str | None = None,
+        to_address: str | None = None,
         subject: str | None = None,
         since: str | None = None,
         before: str | None = None,
@@ -273,7 +326,7 @@ class MailClient:
     ) -> dict[str, Any]:
         ascii_terms: list[str] = []
         utf8_term: tuple[str, str] | None = None
-        for key, val in (("TEXT", text), ("FROM", from_), ("TO", to), ("SUBJECT", subject)):
+        for key, val in (("TEXT", text), ("FROM", from_address), ("TO", to_address), ("SUBJECT", subject)):
             if not val:
                 continue
             if val.isascii():
@@ -315,7 +368,7 @@ class MailClient:
             return []
         typ, data = conn.uid(
             "FETCH",
-            ",".join(map(str, uids)),
+            _uidset(uids),
             "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID)])",
         )
         _check(typ, data, "FETCH")
@@ -331,12 +384,12 @@ class MailClient:
             flags = _parse_flags(meta)
             out[uid] = {
                 "uid": uid,
-                "date": _decode_header(msg["Date"]),
-                "from": _decode_header(msg["From"]),
-                "to": _decode_header(msg["To"]),
-                "subject": _decode_header(msg["Subject"]),
-                "unread": "\\Seen" not in flags,
-                "flagged": "\\Flagged" in flags,
+                "date": _header(msg, "Date"),
+                "from": _header(msg, "From"),
+                "to": _header(msg, "To"),
+                "subject": _header(msg, "Subject"),
+                "unread": SEEN not in flags,
+                "flagged": FLAGGED in flags,
                 "size": _parse_size(meta),
             }
         return [out[u] for u in uids if u in out]
@@ -350,14 +403,10 @@ class MailClient:
                 return item[1], _parse_flags(item[0])
         raise MailError(f"Message UID {uid} not found")
 
-    def get_message(
-        self, folder: str, uid: int, mark_read: bool = False, max_chars: int = 20000, prefer_html: bool = False
-    ) -> dict[str, Any]:
+    def get_message(self, folder: str, uid: int, max_chars: int = 20000, prefer_html: bool = False) -> dict[str, Any]:
         with self.imap() as conn:
-            self._select(conn, folder, readonly=not mark_read)
+            self._select(conn, folder)
             raw, flags = self._fetch_raw(conn, uid)
-            if mark_read:
-                conn.uid("STORE", str(uid), "+FLAGS", "(\\Seen)")
         msg = email.message_from_bytes(raw, policy=email.policy.default)
         body, body_format = self._body_text(msg, prefer_html)
         truncated = len(body) > max_chars
@@ -373,13 +422,13 @@ class MailClient:
         return {
             "folder": folder,
             "uid": uid,
-            "message_id": _decode_header(msg["Message-ID"]),
-            "date": _decode_header(msg["Date"]),
-            "from": _decode_header(msg["From"]),
-            "reply_to": _decode_header(msg["Reply-To"]),
-            "to": _decode_header(msg["To"]),
-            "cc": _decode_header(msg["Cc"]),
-            "subject": _decode_header(msg["Subject"]),
+            "message_id": _header(msg, "Message-ID"),
+            "date": _header(msg, "Date"),
+            "from": _header(msg, "From"),
+            "reply_to": _header(msg, "Reply-To"),
+            "to": _header(msg, "To"),
+            "cc": _header(msg, "Cc"),
+            "subject": _header(msg, "Subject"),
             "flags": flags,
             "body_format": body_format,
             "body": body[:max_chars] + ("\n\n[... truncated ...]" if truncated else ""),
@@ -394,7 +443,7 @@ class MailClient:
             return "", "none"
         try:
             content = part.get_content()
-        except Exception:
+        except (LookupError, ValueError):  # unknown charset or undecodable content
             content = _payload_bytes(part).decode(part.get_content_charset() or "utf-8", errors="replace")
         if part.get_content_subtype() == "html":
             return (content, "html") if prefer_html else (html_to_text(content), "text (converted from html)")
@@ -423,48 +472,36 @@ class MailClient:
 
     # --------------------------------------------------------------- organise
     def set_flags(self, folder: str, uids: list[int], read: bool | None = None, flagged: bool | None = None) -> None:
-        if not uids:
-            raise MailError("No UIDs given")
+        uidset = _uidset(uids)
         with self.imap() as conn:
             self._select(conn, folder, readonly=False)
-            uidset = ",".join(map(str, uids))
-            for flag, val in (("\\Seen", read), ("\\Flagged", flagged)):
+            for flag, val in ((SEEN, read), (FLAGGED, flagged)):
                 if val is None:
                     continue
                 _check(*conn.uid("STORE", uidset, "+FLAGS" if val else "-FLAGS", f"({flag})"), "STORE")
 
     def move(self, folder: str, uids: list[int], destination: str) -> None:
-        if not uids:
-            raise MailError("No UIDs given")
+        uidset = _uidset(uids)
         with self.imap() as conn:
             self._select(conn, folder, readonly=False)
-            self._move(conn, ",".join(map(str, uids)), destination)
+            self._move(conn, uidset, destination)
 
     @staticmethod
     def _move(conn: imaplib.IMAP4, uidset: str, destination: str) -> None:
-        caps = getattr(conn, "capabilities", ())
-        if "MOVE" in caps:
+        if "MOVE" in getattr(conn, "capabilities", ()):
             _check(*conn.uid("MOVE", uidset, _mbox(destination)), f"Move to {destination!r}")
         else:
             _check(*conn.uid("COPY", uidset, _mbox(destination)), f"Copy to {destination!r}")
-            _check(*conn.uid("STORE", uidset, "+FLAGS", "(\\Deleted)"), "STORE")
-            if "UIDPLUS" in caps:
-                conn.uid("EXPUNGE", uidset)
-            else:
-                conn.expunge()
+            _check(*conn.uid("STORE", uidset, "+FLAGS", f"({DELETED})"), "STORE")
+            _expunge(conn, uidset)
 
     def delete(self, folder: str, uids: list[int], permanent: bool = False) -> str:
-        if not uids:
-            raise MailError("No UIDs given")
-        uidset = ",".join(map(str, uids))
+        uidset = _uidset(uids)
         with self.imap() as conn:
             self._select(conn, folder, readonly=False)
             if permanent or folder == self.cfg.trash_folder:
-                _check(*conn.uid("STORE", uidset, "+FLAGS", "(\\Deleted)"), "STORE")
-                if "UIDPLUS" in getattr(conn, "capabilities", ()):
-                    conn.uid("EXPUNGE", uidset)
-                else:
-                    conn.expunge()
+                _check(*conn.uid("STORE", uidset, "+FLAGS", f"({DELETED})"), "STORE")
+                _expunge(conn, uidset)
                 return "permanently deleted"
             self._move(conn, uidset, self.cfg.trash_folder)
             return f"moved to {self.cfg.trash_folder}"
@@ -475,41 +512,29 @@ class MailClient:
             email.utils.formataddr((self.cfg.from_name, self.cfg.username)) if self.cfg.from_name else self.cfg.username
         )
 
-    def build_message(
-        self,
-        to: list[str],
-        subject: str,
-        body: str,
-        cc: list[str] | None = None,
-        bcc: list[str] | None = None,
-        html_body: str | None = None,
-        reply_to_folder: str | None = None,
-        reply_to_uid: int | None = None,
-        reply_all: bool = False,
-        attachments: list[dict[str, str]] | None = None,
-    ) -> tuple[EmailMessage, list[str]]:
+    def build_message(self, spec: OutgoingMessage) -> tuple[EmailMessage, list[str]]:
         """Build a message; returns it with the Bcc list (kept out of the headers)."""
-        to, cc, bcc = list(to or []), list(cc or []), list(bcc or [])
+        to, cc, bcc, subject = list(spec.to), list(spec.cc), list(spec.bcc), spec.subject
         msg = EmailMessage()
-        if reply_to_uid is not None:
+        if spec.reply_to_uid is not None:
             with self.imap() as conn:
-                self._select(conn, reply_to_folder or "INBOX")
-                raw, _ = self._fetch_raw(conn, reply_to_uid)
+                self._select(conn, spec.reply_to_folder or "INBOX")
+                raw, _ = self._fetch_raw(conn, spec.reply_to_uid)
             orig = email.message_from_bytes(raw, policy=email.policy.default)
-            orig_id = str(orig["Message-ID"] or "").strip()
+            orig_id = _header(orig, "Message-ID").strip()
             if orig_id:
                 msg["In-Reply-To"] = orig_id
-                refs = str(orig["References"] or "").split()
+                refs = _header(orig, "References").split()
                 msg["References"] = " ".join([*refs, orig_id])
             if not subject:
-                s = str(orig["Subject"] or "")
+                s = _header(orig, "Subject")
                 subject = s if s.lower().startswith("re:") else f"Re: {s}"
             if not to:
-                to = _addr_list(str(orig["Reply-To"] or orig["From"] or ""))
-            if reply_all:
+                to = _addr_list(_header(orig, "Reply-To") or _header(orig, "From"))
+            if spec.reply_all:
                 me = self.cfg.username.lower()
                 seen = {email.utils.parseaddr(a)[1].lower() for a in to + cc} | {me}
-                for a in _addr_list(str(orig["To"] or "")) + _addr_list(str(orig["Cc"] or "")):
+                for a in _addr_list(_header(orig, "To")) + _addr_list(_header(orig, "Cc")):
                     addr = email.utils.parseaddr(a)[1].lower()
                     if addr not in seen:
                         cc.append(a)
@@ -524,21 +549,21 @@ class MailClient:
         msg["Subject"] = subject
         msg["Date"] = email.utils.formatdate(localtime=True)
         msg["Message-ID"] = email.utils.make_msgid(domain=self.cfg.username.rpartition("@")[2] or None)
-        msg.set_content(body)
-        if html_body:
-            msg.add_alternative(html_body, subtype="html")
-        for att in attachments or []:
+        msg.set_content(spec.body)
+        if spec.html_body:
+            msg.add_alternative(spec.html_body, subtype="html")
+        for att in spec.attachments:
             try:
-                data = base64.b64decode(att["content_base64"], validate=True)
-            except Exception as e:
-                raise MailError(f"Attachment {att.get('filename')!r}: content_base64 is not valid base64") from e
-            maintype, _, subtype = (att.get("content_type") or "application/octet-stream").partition("/")
+                data = base64.b64decode(att.content_base64, validate=True)
+            except ValueError as e:  # binascii.Error
+                raise MailError(f"Attachment {att.filename!r}: content_base64 is not valid base64") from e
+            maintype, _, subtype = (att.content_type or "application/octet-stream").partition("/")
             msg.add_attachment(
-                data, maintype=maintype, subtype=subtype or "octet-stream", filename=att.get("filename") or "attachment"
+                data, maintype=maintype, subtype=subtype or "octet-stream", filename=att.filename or "attachment"
             )
         return msg, bcc
 
-    def send(self, msg: EmailMessage, bcc: list[str], save_copy: bool = True) -> dict[str, Any]:
+    def send(self, msg: EmailMessage, bcc: list[str]) -> dict[str, Any]:
         c = self.cfg
         recipients = [
             a for _, a in email.utils.getaddresses([str(msg.get("To", "")), str(msg.get("Cc", "")), *bcc]) if a
@@ -557,18 +582,19 @@ class MailClient:
         except OSError as e:
             raise MailError(f"Cannot connect to SMTP server {c.smtp_host}:{c.smtp_port}: {e}") from e
 
-        saved = None
-        if save_copy:
-            try:
-                self.append(c.sent_folder, msg, flags="(\\Seen)")
-                saved = c.sent_folder
-            except MailError as e:
-                saved = f"not saved: {e}"
+        saved_to: str | None = None
+        save_error: str | None = None
+        try:
+            self.append(c.sent_folder, msg, flags=f"({SEEN})")
+            saved_to = c.sent_folder
+        except MailError as e:
+            save_error = str(e)
         return {
             "message_id": str(msg["Message-ID"]),
             "recipients": recipients,
             "refused": {k: str(v) for k, v in refused.items()},
-            "saved_to": saved,
+            "saved_to": saved_to,
+            "save_error": save_error,
         }
 
     def append(self, folder: str, msg: EmailMessage, flags: str) -> None:

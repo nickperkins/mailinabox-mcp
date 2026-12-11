@@ -23,7 +23,7 @@ Nextcloud DAV at `/cloud/remote.php/dav/`. Nothing on the box is modified, and M
 
 Behaviour worth knowing:
 
-- `read_email` doesn't mark messages as read unless you pass `mark_as_read`.
+- `read_email` never changes a message. Use `mark_emails` to mark messages read or flagged.
 - `delete_emails` moves messages to Trash. Deleting from Trash, or passing `permanent`, erases them.
 - `send_email` saves a copy to Sent, because Mail-in-a-Box doesn't do that server-side. Replies get correct threading headers.
 - The tools carry MCP annotations (read-only, destructive, open-world), so clients can ask for confirmation before
@@ -168,7 +168,7 @@ docker run -d --name mailinabox-mcp --restart unless-stopped \
 | `MCP_HTTP_HOST` / `MCP_HTTP_PORT` | `127.0.0.1` / `8765` | Listen address |
 | `MCP_HTTP_PATH` | `/mcp` | Endpoint path. `/health` is unauthenticated. |
 | `MCP_AUTH_TOKEN` | (none) | Required. The server won't start in HTTP mode without it. |
-| `MCP_ALLOWED_HOSTS` | localhost and `MIAB_HOST` | `Host` headers to accept (DNS-rebinding protection) |
+| `MCP_ALLOWED_HOSTS` | localhost and `MIAB_HOST` | `Host` headers to accept (DNS-rebinding protection). A bare `*` is refused. |
 | `MCP_JSON_RESPONSE` | `true` | Plain JSON replies instead of SSE, which buffering proxies handle better |
 
 ## Development
