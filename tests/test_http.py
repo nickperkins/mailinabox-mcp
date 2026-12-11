@@ -7,6 +7,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 import httpx
@@ -21,9 +22,7 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-@pytest.fixture(scope="module")
-def server():
-    port = _free_port()
+def _env(**extra: str) -> dict[str, str]:
     env = {
         **os.environ,
         "MIAB_HOST": "box.example.com",
@@ -31,26 +30,44 @@ def server():
         "MIAB_PASSWORD": "x",
         "MIAB_ENV_FILE": "/nonexistent",
         "MCP_TRANSPORT": "http",
-        "MCP_HTTP_PORT": str(port),
-        "MCP_AUTH_TOKEN": TOKEN,
     }
-    env.pop("MCP_ALLOWED_HOSTS", None)
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "mailinabox_mcp.server"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    for name in ("MCP_ALLOWED_HOSTS", "MCP_AUTH_TOKEN", "MCP_AUTH_TOKEN_FILE"):
+        env.pop(name, None)
+    return {**env, **extra}
+
+
+@pytest.fixture(scope="module")
+def server():
+    port = _free_port()
+    env = _env(MCP_HTTP_PORT=str(port), MCP_AUTH_TOKEN=TOKEN)
+    with tempfile.TemporaryFile() as log:  # a file, not a pipe: nothing to drain, and the output survives a failure
+        proc = subprocess.Popen([sys.executable, "-m", "mailinabox_mcp.server"], env=env, stdout=log, stderr=log)
+        base = f"http://127.0.0.1:{port}"
+        for _ in range(100):
+            try:
+                if httpx.get(f"{base}/health").status_code == 200:
+                    break
+            except httpx.HTTPError:
+                time.sleep(0.1)
+        else:
+            proc.kill()
+            log.seek(0)
+            pytest.fail(log.read().decode())
+        yield base
+        proc.terminate()
+        proc.wait(5)
+
+
+def test_refuses_to_start_without_token() -> None:
+    r = subprocess.run(
+        [sys.executable, "-m", "mailinabox_mcp.server"],
+        env=_env(MCP_HTTP_PORT=str(_free_port())),
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
-    base = f"http://127.0.0.1:{port}"
-    for _ in range(100):
-        try:
-            if httpx.get(f"{base}/health").status_code == 200:
-                break
-        except httpx.HTTPError:
-            time.sleep(0.1)
-    else:
-        proc.kill()
-        pytest.fail(proc.stdout.read().decode())
-    yield base
-    proc.terminate()
-    proc.wait(5)
+    assert r.returncode != 0
+    assert "MCP_AUTH_TOKEN" in r.stderr
 
 
 def test_requires_token(server: str) -> None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import posixpath
 import threading
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable
@@ -89,11 +90,24 @@ class DAVClient:
 
     # ---------------------------------------------------------------- basics
     def url(self, href: str) -> str:
-        """Absolute URL for an href (absolute path or full URL), with the path percent-encoded."""
+        """Absolute URL for an href (absolute path or same-origin URL) under the DAV base URL.
+
+        hrefs come from the model, and every request carries the account's credentials, so anything that points
+        at another host or climbs out of the DAV root is refused.
+        """
+        base = urlsplit(self.base)
         if href.startswith(("http://", "https://")):
-            return href
-        parts = urlsplit(self.base)
-        return f"{parts.scheme}://{parts.netloc}{quote(unquote(href), safe='/@:+,;=~')}"
+            parts = urlsplit(href)
+            if (parts.scheme, parts.netloc) != (base.scheme, base.netloc):
+                raise DAVError(f"Refusing {href!r}: it is not on the DAV server {base.netloc}")
+            href = parts.path
+        path = unquote(href)
+        clean = posixpath.normpath(path)
+        if path.endswith("/") and clean != "/":
+            clean += "/"
+        if not f"{clean}/".startswith(base.path):
+            raise DAVError(f"Refusing {path!r}: it is outside the DAV root {base.path}")
+        return f"{base.scheme}://{base.netloc}{quote(clean, safe='/@:+,;=~')}"
 
     @staticmethod
     def path(href: str) -> str:
@@ -110,7 +124,7 @@ class DAVClient:
     ) -> httpx.Response:
         try:
             r = self._client.request(method, self.url(href), content=body, headers=headers or {})
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, httpx.InvalidURL) as e:
             raise DAVError(f"{method} {self.path(href)}: {e}") from e
         if r.status_code == 401:
             raise DAVError("DAV authentication failed (check MIAB_USER / MIAB_PASSWORD)")
@@ -172,17 +186,24 @@ class DAVClient:
     def put(
         self, href: str, data: str, content_type: str, *, etag: str | None = None, create: bool = False
     ) -> str | None:
+        """Create (`create=True`) or replace (`etag` of the version being replaced) a resource, never blindly."""
         headers = {"Content-Type": f"{content_type}; charset=utf-8"}
         if create:
             headers["If-None-Match"] = "*"
         elif etag:
             headers["If-Match"] = etag
+        else:
+            raise DAVError(f"Refusing to overwrite {self.path(href)}: the server gave no ETag to guard the update")
         r = self.request("PUT", href, body=data.encode("utf-8"), headers=headers, ok=(200, 201, 204))
         new_etag: str | None = r.headers.get("ETag")
         return new_etag
 
-    def delete(self, href: str, etag: str | None = None) -> None:
-        self.request("DELETE", href, headers={"If-Match": etag} if etag else None, ok=(200, 204))
+    def delete(self, href: str) -> None:
+        """Delete a resource, but only the version that exists now (If-Match)."""
+        _, etag = self.get(href)
+        if not etag:
+            raise DAVError(f"Refusing to delete {self.path(href)}: the server gave no ETag to guard the delete")
+        self.request("DELETE", href, headers={"If-Match": etag}, ok=(200, 204))
 
     # ------------------------------------------------------------- discovery
     def _first_href(self, resp: list[DAVResponse], tag: str) -> str | None:
@@ -250,3 +271,12 @@ def find_collection(collections: list[dict[str, Any]], ref: str | None, kind: st
             return c
     names = ", ".join(f"{c.get('name') or c['id']!r}" for c in collections)
     raise DAVError(f"No {kind} matching {ref!r}. Available: {names}")
+
+
+def collection_name(collections: list[dict[str, Any]], item_href: str) -> str:
+    """Display name of the collection that holds `item_href` (its id if the collection isn't listed)."""
+    parent = DAVClient.path(item_href).rstrip("/").rpartition("/")[0] + "/"
+    for c in collections:
+        if c["href"] == parent:
+            return str(c.get("name") or c["id"])
+    return parent.rstrip("/").rpartition("/")[2]

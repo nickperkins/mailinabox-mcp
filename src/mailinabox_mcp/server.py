@@ -6,10 +6,8 @@ import base64
 import functools
 import hmac
 import logging
-import os
 from collections.abc import Callable
-from email.message import EmailMessage
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -27,7 +25,7 @@ from .calendars import CalendarClient
 from .config import Config
 from .contacts import ContactsClient
 from .dav import DAVClient, DAVError
-from .mail import MailClient, MailError
+from .mail import DRAFT, SEEN, MailClient, MailError, OutgoingAttachment, OutgoingMessage
 
 log = logging.getLogger("mailinabox_mcp")
 
@@ -58,18 +56,12 @@ def _errors(fn: F) -> F:
         except (MailError, DAVError, ValueError) as e:
             raise ToolError(str(e)) from e
 
-    return wrapper  # type: ignore[return-value]
+    return cast(F, wrapper)
 
 
 # --------------------------------------------------------------------------- #
 # Input models
 # --------------------------------------------------------------------------- #
-class OutgoingAttachment(BaseModel):
-    filename: str
-    content_base64: str = Field(description="File content, base64-encoded")
-    content_type: str = Field("application/octet-stream", description="MIME type, e.g. application/pdf")
-
-
 class ContactEmail(BaseModel):
     email: str
     type: list[str] = Field(default_factory=list, description="e.g. ['work'] or ['home']")
@@ -161,37 +153,45 @@ def build_server(cfg: Config) -> MCPServer:
             offset: Skip this many results, for paging.
         """
         return mail.search(
-            folder, text, from_address, to_address, subject, since, before, unread_only, flagged_only, limit, offset
+            folder,
+            text=text,
+            from_address=from_address,
+            to_address=to_address,
+            subject=subject,
+            since=since,
+            before=before,
+            unread_only=unread_only,
+            flagged_only=flagged_only,
+            limit=limit,
+            offset=offset,
         )
 
     @tool(READ)
-    def read_email(
-        folder: str, uid: int, mark_as_read: bool = False, max_chars: int = 20000, raw_html: bool = False
-    ) -> dict[str, Any]:
-        """Read one email: headers, body text and a list of attachments.
+    def read_email(folder: str, uid: int, max_chars: int = 20000, raw_html: bool = False) -> dict[str, Any]:
+        """Read one email: headers, body text and a list of attachments. Reading does not change the message;
+        use mark_emails to mark it read.
 
         Args:
             folder: Folder containing the message.
             uid: Message UID from search_emails.
-            mark_as_read: Also mark the message as read (off by default: reading does not change it).
             max_chars: Truncate the body after this many characters.
             raw_html: Return the HTML body as-is instead of converting it to text.
         """
-        if mark_as_read and cfg.read_only:
-            raise ToolError("Server is in read-only mode")
-        return mail.get_message(folder, uid, mark_as_read, max_chars, raw_html)
+        return mail.get_message(folder, uid, max_chars, raw_html)
 
     @tool(READ, structured=False)
     def get_attachment(folder: str, uid: int, index: int) -> list[Any]:
         """Download one attachment of an email (index from read_email's attachments list).
 
         Text files are returned as text, images as images, anything else as an embedded binary resource.
+
+        Args:
+            folder: Folder containing the message.
+            uid: Message UID from search_emails.
+            index: Position in the attachments list of read_email (0 is the first).
         """
-        try:
-            meta, data = mail.get_attachment(folder, uid, index)
-        except MailError as e:
-            raise ToolError(str(e)) from e
-        limit = int(os.environ.get("MIAB_MAX_ATTACHMENT_BYTES", str(10 * 1024 * 1024)))
+        meta, data = mail.get_attachment(folder, uid, index)
+        limit = cfg.max_attachment_bytes
         if len(data) > limit:
             raise ToolError(
                 f"Attachment is {len(data)} bytes, above the {limit}-byte limit (MIAB_MAX_ATTACHMENT_BYTES)"
@@ -199,7 +199,11 @@ def build_server(cfg: Config) -> MCPServer:
         ctype = meta["content_type"]
         header = TextContent(type="text", text=f"{meta['filename'] or 'attachment'} ({ctype}, {len(data)} bytes)")
         if ctype.startswith("text/") or ctype in ("application/json", "application/xml", "text/calendar"):
-            return [header, TextContent(type="text", text=data.decode(meta["charset"] or "utf-8", errors="replace"))]
+            try:
+                text = data.decode(meta["charset"] or "utf-8", errors="replace")
+            except LookupError:  # the message names a charset Python doesn't know
+                text = data.decode("utf-8", errors="replace")
+            return [header, TextContent(type="text", text=text)]
         b64 = base64.b64encode(data).decode()
         if ctype.startswith("image/"):
             return [header, ImageContent(type="image", data=b64, mime_type=ctype)]
@@ -226,13 +230,25 @@ def build_server(cfg: Config) -> MCPServer:
 
     @tool(WRITE, write=True)
     def move_emails(folder: str, uids: list[int], destination: str) -> str:
-        """Move emails to another folder (e.g. Archive, Spam, or a custom folder)."""
+        """Move emails to another folder (e.g. Archive, Spam, or a custom folder).
+
+        Args:
+            folder: Folder the messages are in.
+            uids: Message UIDs from search_emails.
+            destination: Folder to move them to (from list_folders).
+        """
         mail.move(folder, uids, destination)
         return f"Moved {len(uids)} message(s) from {folder} to {destination}"
 
     @tool(DESTRUCTIVE, write=True)
     def delete_emails(folder: str, uids: list[int], permanent: bool = False) -> str:
-        """Delete emails. By default they are moved to Trash; permanent=true (or deleting from Trash) erases them."""
+        """Delete emails. By default they are moved to Trash; permanent=true (or deleting from Trash) erases them.
+
+        Args:
+            folder: Folder the messages are in.
+            uids: Message UIDs from search_emails.
+            permanent: Erase instead of moving to Trash.
+        """
         result = mail.delete(folder, uids, permanent)
         return f"{len(uids)} message(s) {result}"
 
@@ -242,10 +258,10 @@ def build_server(cfg: Config) -> MCPServer:
         mail.create_folder(name)
         return f"Created folder {name}"
 
-    def _compose(
+    def _outgoing(
+        body: str,
         to: list[str] | None,
         subject: str,
-        body: str,
         cc: list[str] | None,
         bcc: list[str] | None,
         html_body: str | None,
@@ -253,18 +269,19 @@ def build_server(cfg: Config) -> MCPServer:
         reply_to_uid: int | None,
         reply_all: bool,
         attachments: list[OutgoingAttachment] | None,
-    ) -> tuple[EmailMessage, list[str]]:
-        return mail.build_message(
-            to or [],
-            subject,
-            body,
-            cc,
-            bcc,
-            html_body,
-            reply_to_folder,
-            reply_to_uid,
-            reply_all,
-            [a.model_dump() for a in attachments or []],
+    ) -> OutgoingMessage:
+        """Tool arguments (None for omitted) to an OutgoingMessage."""
+        return OutgoingMessage(
+            body=body,
+            to=to or [],
+            subject=subject,
+            cc=cc or [],
+            bcc=bcc or [],
+            html_body=html_body,
+            reply_to_folder=reply_to_folder,
+            reply_to_uid=reply_to_uid,
+            reply_all=reply_all,
+            attachments=attachments or [],
         )
 
     if cfg.allow_send:
@@ -299,8 +316,8 @@ def build_server(cfg: Config) -> MCPServer:
                 reply_all: Reply to all original recipients.
                 attachments: Files to attach.
             """
-            msg, bcc_list = _compose(
-                to, subject, body, cc, bcc, html_body, reply_to_folder, reply_to_uid, reply_all, attachments
+            msg, bcc_list = mail.build_message(
+                _outgoing(body, to, subject, cc, bcc, html_body, reply_to_folder, reply_to_uid, reply_all, attachments)
             )
             return mail.send(msg, bcc_list)
 
@@ -321,14 +338,13 @@ def build_server(cfg: Config) -> MCPServer:
 
         Takes the same arguments as send_email (including replying to a message).
         """
-        msg, bcc_list = _compose(
-            to, subject, body, cc, bcc, html_body, reply_to_folder, reply_to_uid, reply_all, attachments
+        msg, bcc_list = mail.build_message(
+            _outgoing(body, to, subject, cc, bcc, html_body, reply_to_folder, reply_to_uid, reply_all, attachments)
         )
         if bcc_list:
             msg["Bcc"] = ", ".join(bcc_list)
-        drafts = os.environ.get("MIAB_DRAFTS_FOLDER", "Drafts")
-        mail.append(drafts, msg, "(\\Draft \\Seen)")
-        return f"Draft saved to {drafts}"
+        mail.append(cfg.drafts_folder, msg, f"({DRAFT} {SEEN})")
+        return f"Draft saved to {cfg.drafts_folder}"
 
     # ============================================================= CALENDAR
     @tool(READ)
@@ -353,7 +369,11 @@ def build_server(cfg: Config) -> MCPServer:
 
     @tool(READ)
     def get_event(href: str) -> dict[str, Any]:
-        """Get full details of an event (description, attendees, recurrence rule, reminders) by href."""
+        """Get full details of an event (description, attendees, recurrence rule, reminders).
+
+        Args:
+            href: Event href from list_events.
+        """
         return cal.get_event(href)
 
     @tool(WRITE, write=True)
@@ -403,6 +423,17 @@ def build_server(cfg: Config) -> MCPServer:
         """Change an event. Only the fields given are changed; pass "" to clear location, description or
         recurrence_rule, and [] to remove reminders. Moving only `start` keeps the duration.
         For a recurring event this changes the whole series.
+
+        Args:
+            href: Event href from list_events.
+            summary: New title.
+            start: New start (YYYY-MM-DD for all-day, or YYYY-MM-DDTHH:MM).
+            end: New end, same form as start (all-day end dates are inclusive).
+            location: New location; "" clears it.
+            description: New notes; "" clears them.
+            recurrence_rule: New iCalendar RRULE; "" makes the event non-recurring.
+            reminder_minutes: Replaces the reminders (minutes before the start); [] removes them.
+            timezone: IANA timezone for times without an offset (default: server timezone).
         """
         return cal.update_event(
             href, summary, start, end, location, description, recurrence_rule, reminder_minutes, timezone
@@ -410,14 +441,23 @@ def build_server(cfg: Config) -> MCPServer:
 
     @tool(DESTRUCTIVE, write=True)
     def delete_event(href: str) -> str:
-        """Delete an event (all occurrences, if recurring)."""
+        """Delete an event (all occurrences, if recurring).
+
+        Args:
+            href: Event href from list_events.
+        """
         cal.delete(href)
         return "Event deleted"
 
     # ---------------------------------------------------------------- tasks
     @tool(READ)
     def list_tasks(calendar: str | None = None, include_completed: bool = False) -> list[dict[str, Any]]:
-        """List tasks (to-dos), open ones first, ordered by due date."""
+        """List tasks (to-dos), open ones first, ordered by due date.
+
+        Args:
+            calendar: Task list name or id (default: all task lists).
+            include_completed: Also list completed tasks.
+        """
         return cal.list_tasks(calendar, include_completed)
 
     @tool(WRITE, write=True)
@@ -428,7 +468,15 @@ def build_server(cfg: Config) -> MCPServer:
         priority: int | None = None,
         calendar: str | None = None,
     ) -> dict[str, Any]:
-        """Create a task. priority: 1 (highest) to 9 (lowest)."""
+        """Create a task.
+
+        Args:
+            summary: Task title.
+            due: Due date (YYYY-MM-DD) or date-time (YYYY-MM-DDTHH:MM).
+            description: Notes.
+            priority: 1 (highest) to 9 (lowest).
+            calendar: Task list name or id (default: the first task list; one called "Tasks" is created if none exists).
+        """
         return cal.create_task(summary, calendar, due, description, priority)
 
     @tool(WRITE, write=True)
@@ -440,12 +488,25 @@ def build_server(cfg: Config) -> MCPServer:
         description: str | None = None,
         priority: int | None = None,
     ) -> dict[str, Any]:
-        """Update a task or mark it completed/not completed. Pass due="" to clear the due date."""
+        """Update a task or mark it completed/not completed. Pass due="" to clear the due date.
+
+        Args:
+            href: Task href from list_tasks.
+            completed: true = mark completed, false = reopen, omit = leave.
+            summary: New title.
+            due: New due date (YYYY-MM-DD or YYYY-MM-DDTHH:MM); "" clears it.
+            description: New notes; "" clears them.
+            priority: 1 (highest) to 9 (lowest).
+        """
         return cal.update_task(href, completed, summary, due, description, priority)
 
     @tool(DESTRUCTIVE, write=True)
     def delete_task(href: str) -> str:
-        """Delete a task."""
+        """Delete a task.
+
+        Args:
+            href: Task href from list_tasks.
+        """
         cal.delete(href)
         return "Task deleted"
 
@@ -459,12 +520,22 @@ def build_server(cfg: Config) -> MCPServer:
     def search_contacts(
         query: str | None = None, address_book: str | None = None, limit: int = 50
     ) -> list[dict[str, Any]]:
-        """Find contacts by name, email, organisation, nickname or phone number. Omit query to list all."""
+        """Find contacts by name, email, organisation, nickname or phone number. Omit query to list all.
+
+        Args:
+            query: Text to look for (case-insensitive substring; phone numbers match on digits).
+            address_book: Address book name or id (default: all address books).
+            limit: Max contacts returned.
+        """
         return contacts.search(query, address_book, limit)
 
     @tool(READ)
     def get_contact(href: str) -> dict[str, Any]:
-        """Get every detail of a contact (addresses, birthday, notes, ...) by href."""
+        """Get every detail of a contact (addresses, birthday, notes, ...).
+
+        Args:
+            href: Contact href from search_contacts.
+        """
         return contacts.get(href)
 
     @tool(WRITE, write=True)
@@ -483,7 +554,21 @@ def build_server(cfg: Config) -> MCPServer:
         address_book: str | None = None,
     ) -> dict[str, Any]:
         """Create a contact. `name` is the display name; it is derived from given/family name if omitted.
-        birthday is YYYY-MM-DD."""
+
+        Args:
+            name: Display name.
+            given_name: First name.
+            family_name: Last name.
+            emails: Email addresses, each with an optional type list.
+            phones: Phone numbers, each with an optional type list.
+            organization: Company or organisation.
+            title: Job title.
+            addresses: Postal addresses.
+            birthday: YYYY-MM-DD.
+            nickname: Nickname.
+            note: Free-text notes.
+            address_book: Address book name or id (default: the first one).
+        """
         return contacts.create(
             _contact_fields(
                 name=name,
@@ -517,7 +602,22 @@ def build_server(cfg: Config) -> MCPServer:
         note: str | None = None,
     ) -> dict[str, Any]:
         """Update a contact. Only fields given are changed. Lists (emails, phones, addresses) replace the
-        existing list entirely, so include existing entries you want to keep. Pass "" to clear a text field."""
+        existing list entirely, so include existing entries you want to keep. Pass "" to clear a text field.
+
+        Args:
+            href: Contact href from search_contacts.
+            name: Display name.
+            given_name: First name.
+            family_name: Last name.
+            emails: Replaces all email addresses.
+            phones: Replaces all phone numbers.
+            organization: Company or organisation.
+            title: Job title.
+            addresses: Replaces all postal addresses.
+            birthday: YYYY-MM-DD.
+            nickname: Nickname.
+            note: Free-text notes.
+        """
         return contacts.update(
             href,
             _contact_fields(
@@ -537,7 +637,11 @@ def build_server(cfg: Config) -> MCPServer:
 
     @tool(DESTRUCTIVE, write=True)
     def delete_contact(href: str) -> str:
-        """Delete a contact."""
+        """Delete a contact.
+
+        Args:
+            href: Contact href from search_contacts.
+        """
         contacts.delete(href)
         return "Contact deleted"
 
@@ -575,6 +679,11 @@ class BearerAuth:
 
 
 def build_http_app(cfg: Config, mcp: MCPServer) -> Any:
+    """The Streamable HTTP ASGI app. Every route but /health requires the bearer token, which must be set."""
+    if not cfg.auth_token:
+        raise SystemExit(
+            "mailinabox-mcp: refusing to serve HTTP without MCP_AUTH_TOKEN. Generate one with `openssl rand -hex 32`."
+        )
     from starlette.requests import Request
     from starlette.responses import JSONResponse
 
@@ -584,7 +693,7 @@ def build_http_app(cfg: Config, mcp: MCPServer) -> Any:
 
     hosts = cfg.allowed_hosts or ["127.0.0.1:*", "localhost:*", "[::1]:*", "127.0.0.1", "localhost", cfg.host]
     security = TransportSecuritySettings(
-        enable_dns_rebinding_protection="*" not in hosts,
+        enable_dns_rebinding_protection=True,
         allowed_hosts=hosts,
         allowed_origins=[
             f"https://{h}" for h in hosts if "*" not in h and not h.startswith(("127.", "localhost", "["))
@@ -597,25 +706,18 @@ def build_http_app(cfg: Config, mcp: MCPServer) -> Any:
         host=cfg.http_host,
         max_request_body_size=32 * 1024 * 1024,
     )
-    return BearerAuth(app, cfg.auth_token) if cfg.auth_token else app
+    return BearerAuth(app, cfg.auth_token)
 
 
 def main() -> None:
-    logging.basicConfig(
-        level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-    )
     cfg = Config.from_env()
+    logging.basicConfig(level=cfg.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     mcp = build_server(cfg)
     if cfg.transport == "stdio":
         mcp.run("stdio")
         return
 
-    loopback = cfg.http_host in ("127.0.0.1", "localhost", "::1")
-    if not cfg.auth_token and not (loopback and os.environ.get("MCP_ALLOW_NO_AUTH", "").lower() in ("1", "true")):
-        raise SystemExit(
-            "mailinabox-mcp: refusing to serve HTTP without MCP_AUTH_TOKEN. Generate one with "
-            "`openssl rand -hex 32`. (For loopback-only testing you may set MCP_ALLOW_NO_AUTH=true.)"
-        )
+    app = build_http_app(cfg, mcp)
     import uvicorn
 
     log.info(
@@ -628,7 +730,7 @@ def main() -> None:
         cfg.allow_send,
     )
     uvicorn.run(
-        build_http_app(cfg, mcp),
+        app,
         host=cfg.http_host,
         port=cfg.http_port,
         proxy_headers=True,

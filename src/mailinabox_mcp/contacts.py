@@ -8,7 +8,7 @@ from typing import Any
 
 import vobject
 
-from .dav import DAVClient, DAVError, _q, find_collection
+from .dav import DAVClient, DAVError, _q, collection_name, find_collection
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +25,13 @@ def _types(line: Any) -> list[str]:
 
 def _lines(card: Any, name: str) -> list[Any]:
     return list(card.contents.get(name.lower(), []))
+
+
+def _parse_card(data: str, href: str) -> Any:
+    try:
+        return vobject.readOne(data)
+    except (vobject.base.VObjectError, StopIteration, ValueError) as e:
+        raise DAVError(f"{href} is not a readable vCard: {e}") from e
 
 
 class ContactsClient:
@@ -71,9 +78,9 @@ class ContactsClient:
             if not data:
                 continue
             try:
-                out.append((r.href, r.text(_q("d:getetag")), vobject.readOne(data)))
-            except Exception as e:  # skip unparsable cards rather than failing the whole listing
-                log.warning("Skipping unparsable vCard %s: %s", r.href, e)
+                out.append((r.href, r.text(_q("d:getetag")), _parse_card(data, r.href)))
+            except DAVError as e:  # skip unparsable cards rather than failing the whole listing
+                log.warning("Skipping unparsable vCard: %s", e)
                 continue
         return out
 
@@ -149,7 +156,8 @@ class ContactsClient:
 
     def get(self, href: str) -> dict[str, Any]:
         data, etag = self.dav.get(href)
-        d = self._contact_dict(vobject.readOne(data), href, href.rstrip("/").rsplit("/", 2)[-2], detail=True)
+        book = collection_name(self.list_address_books(), href)
+        d = self._contact_dict(_parse_card(data, href), href, book, detail=True)
         d["etag"] = etag
         return d
 
@@ -178,7 +186,8 @@ class ContactsClient:
             card.add("fn").value = f["name"]
         if not hasattr(card, "fn") or not card.fn.value:
             n = card.n.value if hasattr(card, "n") else None
-            full = " ".join(x for x in ((n.given, n.family) if n else ()) if x) or (f.get("emails") or [""])[0]
+            first_email = f["emails"][0]["email"] if f.get("emails") else ""
+            full = " ".join(x for x in ((n.given, n.family) if n else ()) if x) or first_email
             if hasattr(card, "fn"):
                 card.remove(card.fn)
             card.add("fn").value = full or "Unnamed"
@@ -187,12 +196,9 @@ class ContactsClient:
             card.add("n").value = vobject.vcard.Name(family=parts[1] if len(parts) > 1 else "", given=parts[0])
 
         if f.get("emails") is not None:
-            replace(
-                "email",
-                [(e, ["internet"]) if isinstance(e, str) else (e["email"], e.get("type") or []) for e in f["emails"]],
-            )
+            replace("email", [(e["email"], e.get("type") or []) for e in f["emails"]])
         if f.get("phones") is not None:
-            replace("tel", [(p, []) if isinstance(p, str) else (p["number"], p.get("type") or []) for p in f["phones"]])
+            replace("tel", [(p["number"], p.get("type") or []) for p in f["phones"]])
         if f.get("organization") is not None:
             for line in _lines(card, "org"):
                 card.remove(line)
@@ -217,7 +223,7 @@ class ContactsClient:
                     country=a.get("country", ""),
                 )
                 if a.get("type"):
-                    line.type_param = a["type"].upper() if isinstance(a["type"], str) else a["type"][0].upper()
+                    line.type_param = a["type"].upper()
 
     def create(self, fields: dict[str, Any], address_book: str | None = None) -> dict[str, Any]:
         if not any(fields.get(k) for k in ("name", "given_name", "family_name", "emails", "organization")):
@@ -235,7 +241,7 @@ class ContactsClient:
 
     def update(self, href: str, fields: dict[str, Any]) -> dict[str, Any]:
         data, etag = self.dav.get(href)
-        card = vobject.readOne(data)
+        card = _parse_card(data, href)
         self._apply(card, fields)
         for line in _lines(card, "rev"):
             card.remove(line)
