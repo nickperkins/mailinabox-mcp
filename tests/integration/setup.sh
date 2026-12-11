@@ -92,7 +92,12 @@ namespace inbox {
 }
 EOF
 # Detach stdio: the daemon would otherwise hold the caller's pipe open (and hang CI steps).
-dovecot -c "$ROOT/dovecot/dovecot.conf" </dev/null >/dev/null 2>&1
+if ! dovecot -c "$ROOT/dovecot/dovecot.conf" </dev/null >"$ROOT/dovecot/start.log" 2>&1; then
+  cat "$ROOT/dovecot/start.log" >&2
+  echo "Dovecot failed to start (this config targets Dovecot 2.3, as on Mail-in-a-Box;" \
+       "found $(dovecot --version))" >&2
+  exit 1
+fi
 
 # -------------------------------------------------------------- Nextcloud
 docker rm -f "$NC_NAME" >/dev/null 2>&1 || true

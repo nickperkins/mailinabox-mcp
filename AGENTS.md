@@ -38,7 +38,8 @@ uv run pytest                        # unit + HTTP tests (integration auto-skips
 uv lock --check                      # if you changed dependencies, commit uv.lock too
 ```
 
-To run the integration test locally (needs root, Docker and Ubuntu/Debian):
+To run the integration test locally (needs root, Docker, and Ubuntu 24.04 or earlier / Debian 12, because the
+fixture config is for Dovecot 2.3, as on Mail-in-a-Box; Ubuntu 26.04 ships Dovecot 2.4):
 
 ```sh
 sudo tests/integration/setup.sh                      # NEXTCLOUD_IMAGE=nextcloud:stable-apache to try newer

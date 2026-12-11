@@ -52,7 +52,9 @@ jobs:
 
   integration:
     name: Integration (Nextcloud ${{ matrix.nextcloud }})
-    runs-on: ubuntu-latest
+    # Pinned: Mail-in-a-Box runs Dovecot 2.3 and so does 24.04. ubuntu-latest (26.04) ships
+    # Dovecot 2.4, whose config format tests/integration/setup.sh does not use.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
