@@ -1,0 +1,33 @@
+[Unit]
+Description=MCP server for Mail-in-a-Box (email, calendar, contacts)
+After=network-online.target dovecot.service postfix.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mailinabox-mcp
+Group=mailinabox-mcp
+WorkingDirectory=/opt/mailinabox-mcp
+EnvironmentFile=/etc/mailinabox-mcp.env
+ExecStart=/opt/mailinabox-mcp/.venv/bin/mailinabox-mcp
+Restart=on-failure
+RestartSec=5
+
+# Hardening: the service only needs outbound connections to the box itself.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
