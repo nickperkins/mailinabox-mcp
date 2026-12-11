@@ -1,154 +1,69 @@
 #!/usr/bin/env bash
 # Start throwaway servers that mimic a Mail-in-a-Box box, for tests/test_integration.py:
-#   - Dovecot IMAPS on 127.0.0.1:10993, laid out like Mail-in-a-Box (Maildir, "." separator,
-#     Sent/Drafts/Trash/Spam/Archive with special-use flags). Works with Dovecot 2.3
-#     (Mail-in-a-Box, Ubuntu <= 24.04) and 2.4 (Ubuntu 26.04+, Debian 13+).
+#   - Dovecot IMAPS on 127.0.0.1:10993, laid out like Mail-in-a-Box (see dovecot.sh). It runs
+#     on this machine, or with DOVECOT_IMAGE=ubuntu:22.04 (say) in a container of that release,
+#     so any Ubuntu's Dovecot can be tested on any host. Dovecot 2.3 and 2.4 are supported.
 #   - Nextcloud (Mail-in-a-Box's CalDAV/CardDAV server) in Docker on 127.0.0.1:8080
 # and write an env file for the tests. The SMTP side is tests/integration/smtp_server.py,
 # which you start separately (it needs the project's Python environment).
 #
-# Needs root (for Dovecot), Docker and an apt-based system (Ubuntu/Debian). Idempotent.
+# Needs root and Docker; without DOVECOT_IMAGE, also an apt-based system. Idempotent.
 # NEXTCLOUD_IMAGE=none skips Nextcloud (to use one already running on NEXTCLOUD_PORT).
 #   sudo tests/integration/setup.sh
 #
-# Settings (environment): MIAB_TEST_ROOT (/srv/miab-test), NEXTCLOUD_IMAGE (nextcloud:27-apache,
-# the major version Mail-in-a-Box ships), NEXTCLOUD_PORT (8080), MIAB_TEST_PASSWORD.
+# Settings (environment): MIAB_TEST_ROOT (/srv/miab-test), DOVECOT_IMAGE (unset: this machine;
+# ubuntu:22.04 is what Mail-in-a-Box runs), NEXTCLOUD_IMAGE (nextcloud:27-apache, the major
+# version Mail-in-a-Box ships), NEXTCLOUD_PORT (8080), MIAB_TEST_PASSWORD.
 set -euo pipefail
 
 ROOT=${MIAB_TEST_ROOT:-/srv/miab-test}
 NC_IMAGE=${NEXTCLOUD_IMAGE:-nextcloud:27-apache}
 NC_PORT=${NEXTCLOUD_PORT:-8080}
 NC_NAME=miab-test-nextcloud
+DOVECOT_IMAGE=${DOVECOT_IMAGE:-}
+DOVECOT_NAME=miab-test-dovecot
+HERE=$(cd "$(dirname "$0")" && pwd)
 ACCOUNT=me@example.com
 PASSWORD=${MIAB_TEST_PASSWORD:-Miab-Test-Pass-2026}
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
 
 # ---------------------------------------------------------------- Dovecot
-if ! command -v dovecot >/dev/null; then
-  apt-get update -qq
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq dovecot-imapd >/dev/null
-fi
-systemctl stop dovecot 2>/dev/null || true          # the distro instance is not needed
-doveadm -c "$ROOT/dovecot/dovecot.conf" stop 2>/dev/null || true
-id vmail >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin vmail
-
 mkdir -p "$ROOT/dovecot" "$ROOT/mail"
-chown vmail:vmail "$ROOT/mail"
 if [ ! -f "$ROOT/cert.pem" ]; then
   openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=localhost \
     -keyout "$ROOT/key.pem" -out "$ROOT/cert.pem" 2>/dev/null
 fi
 chmod 644 "$ROOT/key.pem"   # throwaway test key; the unprivileged SMTP test server reads it
-echo "$ACCOUNT:$(doveadm pw -s SHA512-CRYPT -p "$PASSWORD")::::::" > "$ROOT/dovecot/users"
 
-# The mailbox layout Mail-in-a-Box uses: Maildir, "." separator, special-use folders.
-NAMESPACE=$(cat <<'EOF'
-namespace inbox {
-  inbox = yes
-  separator = .
-  mailbox Drafts {
-    special_use = \Drafts
-    auto = subscribe
-  }
-  mailbox Sent {
-    special_use = \Sent
-    auto = subscribe
-  }
-  mailbox Trash {
-    special_use = \Trash
-    auto = subscribe
-  }
-  mailbox Spam {
-    special_use = \Junk
-    auto = subscribe
-  }
-  mailbox Archive {
-    special_use = \Archive
-    auto = subscribe
-  }
-}
-EOF
-)
+# Stop any instance from an earlier run, in either mode.
+docker rm -f "$DOVECOT_NAME" >/dev/null 2>&1 || true
+if command -v doveadm >/dev/null; then
+  doveadm -c "$ROOT/dovecot/dovecot.conf" stop 2>/dev/null || true
+fi
 
-DOVECOT_VERSION=$(dovecot --version | cut -d' ' -f1)
-case "$DOVECOT_VERSION" in
-  2.3.*)  # Mail-in-a-Box's version (Ubuntu 22.04 ships 2.3.16)
-    cat > "$ROOT/dovecot/dovecot.conf" <<EOF
-protocols = imap
-listen = 127.0.0.1
-base_dir = $ROOT/dovecot/run
-log_path = $ROOT/dovecot/dovecot.log
-ssl = required
-ssl_cert = <$ROOT/cert.pem
-ssl_key = <$ROOT/key.pem
-auth_mechanisms = plain login
-service imap-login {
-  inet_listener imap {
-    port = 0
-  }
-  inet_listener imaps {
-    port = 10993
-  }
-}
-passdb {
-  driver = passwd-file
-  args = scheme=SHA512-CRYPT $ROOT/dovecot/users
-}
-userdb {
-  driver = static
-  args = uid=vmail gid=vmail home=$ROOT/mail/%d/%n
-}
-mail_location = maildir:$ROOT/mail/%d/%n
-$NAMESPACE
-EOF
-    ;;
-  2.4.*)  # new config syntax (Ubuntu 26.04+, Debian 13+)
-    cat > "$ROOT/dovecot/dovecot.conf" <<EOF
-dovecot_config_version = 2.4.0
-dovecot_storage_version = 2.4.0
-protocols = imap
-listen = 127.0.0.1
-base_dir = $ROOT/dovecot/run
-log_path = $ROOT/dovecot/dovecot.log
-ssl = required
-ssl_server_cert_file = $ROOT/cert.pem
-ssl_server_key_file = $ROOT/key.pem
-auth_mechanisms = plain login
-service imap-login {
-  inet_listener imap {
-    port = 0
-  }
-  inet_listener imaps {
-    port = 10993
-  }
-}
-passdb passwd-file {
-  passwd_file_path = $ROOT/dovecot/users
-  default_password_scheme = SHA512-CRYPT
-}
-userdb static {
-  fields {
-    uid = vmail
-    gid = vmail
-    home = $ROOT/mail/%{user | domain}/%{user | username}
-  }
-}
-mail_driver = maildir
-mail_path = $ROOT/mail/%{user | domain}/%{user | username}
-$NAMESPACE
-EOF
-    ;;
-  *)
-    echo "Unsupported Dovecot version $DOVECOT_VERSION (expected 2.3 or 2.4)" >&2
-    exit 1
-    ;;
-esac
-# Detach stdio: the daemon would otherwise hold the caller's pipe open (and hang CI steps).
-if ! dovecot -c "$ROOT/dovecot/dovecot.conf" </dev/null >"$ROOT/dovecot/start.log" 2>&1; then
-  cat "$ROOT/dovecot/start.log" >&2
-  echo "Dovecot $DOVECOT_VERSION failed to start" >&2
-  exit 1
+export MIAB_TEST_ROOT=$ROOT MIAB_TEST_ACCOUNT=$ACCOUNT MIAB_TEST_PASSWORD=$PASSWORD
+if [ -n "$DOVECOT_IMAGE" ]; then
+  # Dovecot from a chosen Ubuntu release, whatever this machine runs. Host networking keeps
+  # it on 127.0.0.1:10993, and $ROOT is mounted at the same path inside.
+  docker run -d --name "$DOVECOT_NAME" --network host \
+    -v "$ROOT:$ROOT" -v "$HERE/dovecot.sh:/usr/local/bin/miab-test-dovecot:ro" \
+    -e MIAB_TEST_ROOT -e MIAB_TEST_ACCOUNT -e MIAB_TEST_PASSWORD \
+    "$DOVECOT_IMAGE" bash /usr/local/bin/miab-test-dovecot --foreground >/dev/null
+  echo "Waiting for Dovecot in $DOVECOT_IMAGE..."
+  for _ in $(seq 1 150); do
+    (echo > /dev/tcp/127.0.0.1/10993) 2>/dev/null && break
+    if [ "$(docker inspect -f '{{.State.Running}}' "$DOVECOT_NAME")" != true ]; then
+      docker logs "$DOVECOT_NAME" >&2; echo "Dovecot container exited" >&2; exit 1
+    fi
+    sleep 2
+  done
+  (echo > /dev/tcp/127.0.0.1/10993) 2>/dev/null || {
+    docker logs "$DOVECOT_NAME" >&2; echo "Dovecot did not start" >&2; exit 1; }
+  echo "Dovecot: $(docker exec "$DOVECOT_NAME" dovecot --version) ($DOVECOT_IMAGE)"
+else
+  bash "$HERE/dovecot.sh"
+  echo "Dovecot: $(dovecot --version) (this machine)"
 fi
 
 # -------------------------------------------------------------- Nextcloud

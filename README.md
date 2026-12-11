@@ -181,7 +181,8 @@ uv run pytest                                                        # unit + HT
 
 `tests/test_integration.py` drives every tool through the MCP protocol against real servers. It is skipped
 unless `MIAB_INTEGRATION=1` is set. `tests/integration/setup.sh` starts throwaway servers configured like
-Mail-in-a-Box: Dovecot, and Nextcloud 27 in Docker. `tests/integration/smtp_server.py` provides SMTP. See
+Mail-in-a-Box: Dovecot (optionally from any Ubuntu release, in a container) and Nextcloud 27, in Docker.
+`tests/integration/smtp_server.py` provides SMTP. See
 [AGENTS.md](AGENTS.md) for the exact steps. The test can also be pointed at a real box, but use a test account:
 it sends mail to itself, and it creates and then deletes its own folder, events, tasks and contacts.
 
@@ -189,8 +190,8 @@ On every push and pull request, CI ([`.github/workflows/ci.yml`](.github/workflo
 
 - lint, format and type checks
 - the tests on Python 3.10–3.13
-- the integration test on Dovecot 2.3 with Nextcloud 27 (what Mail-in-a-Box runs), and on Dovecot 2.4 with the
-  latest stable Nextcloud
+- the integration test on Ubuntu 22.04's Dovecot with Nextcloud 27 (exactly what Mail-in-a-Box runs), and on
+  Ubuntu 26.04's Dovecot 2.4 with the latest stable Nextcloud
 - a Docker build and smoke test
 
 Contributor and agent conventions are in [AGENTS.md](AGENTS.md).

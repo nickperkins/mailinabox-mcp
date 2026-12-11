@@ -52,19 +52,21 @@ jobs:
 
   integration:
     name: Integration (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
+    # Dovecot runs in a container of the chosen Ubuntu release, so these jobs don't depend on
+    # which Ubuntu the runner has, or on GitHub still offering an old runner image.
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          # What Mail-in-a-Box runs today: Dovecot 2.3 and Nextcloud 27.
-          - name: Dovecot 2.3, Nextcloud 27
-            os: ubuntu-24.04
+          # What Mail-in-a-Box runs today: Ubuntu 22.04 (Dovecot 2.3.16) and Nextcloud 27.
+          - name: Mail-in-a-Box, Ubuntu 22.04 + Nextcloud 27
+            dovecot: ubuntu:22.04
             nextcloud: 27-apache
-          # Latest of both, to catch upcoming changes: Dovecot 2.4 (Ubuntu 26.04+) and Nextcloud stable.
-          - name: Dovecot 2.4, Nextcloud stable
-            os: ubuntu-latest
+          # Latest of both, to catch upcoming changes: Dovecot 2.4 and Nextcloud stable.
+          - name: Latest, Ubuntu 26.04 + Nextcloud stable
+            dovecot: ubuntu:26.04
             nextcloud: stable-apache
     steps:
       - uses: actions/checkout@v7
@@ -73,7 +75,9 @@ jobs:
           enable-cache: true
       - run: uv sync --locked
       - name: Start Dovecot and Nextcloud
-        run: sudo NEXTCLOUD_IMAGE=nextcloud:${{ matrix.nextcloud }} tests/integration/setup.sh
+        run: >-
+          sudo DOVECOT_IMAGE=${{ matrix.dovecot }} NEXTCLOUD_IMAGE=nextcloud:${{ matrix.nextcloud }}
+          tests/integration/setup.sh
       - name: Start SMTP test server
         run: |
           nohup uv run python tests/integration/smtp_server.py /srv/miab-test/test.env > smtp.log 2>&1 &
@@ -90,7 +94,8 @@ jobs:
         if: failure()
         run: |
           echo "::group::SMTP"; cat smtp.log || true; echo "::endgroup::"
-          echo "::group::Dovecot"; sudo cat /srv/miab-test/dovecot/dovecot.log || true; echo "::endgroup::"
+          echo "::group::Dovecot"; docker logs miab-test-dovecot 2>&1 | tail -50
+          sudo cat /srv/miab-test/dovecot/dovecot.log || true; echo "::endgroup::"
           echo "::group::Nextcloud"; docker logs miab-test-nextcloud 2>&1 | tail -200; echo "::endgroup::"
 
   docker:

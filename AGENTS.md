@@ -22,7 +22,7 @@ HTTP behind Mail-in-a-Box's nginx with a bearer token. See `README.md` for the u
 | `tests/test_units.py` | Pure-function tests |
 | `tests/test_http.py` | Starts the HTTP server in a subprocess: auth, Host checks, an MCP session |
 | `tests/test_integration.py` | Drives every tool through MCP (stdio) against real servers. Skipped unless `MIAB_INTEGRATION=1`. |
-| `tests/integration/` | `setup.sh` (Dovecot + Nextcloud, configured like Mail-in-a-Box) and `smtp_server.py` |
+| `tests/integration/` | `setup.sh` (starts everything), `dovecot.sh` (Dovecot configured like Mail-in-a-Box, on the host or in an Ubuntu container) and `smtp_server.py` |
 | `deploy/`, `Dockerfile` | systemd unit and container image |
 
 ## Commands
@@ -38,10 +38,11 @@ uv run pytest                        # unit + HTTP tests (integration auto-skips
 uv lock --check                      # if you changed dependencies, commit uv.lock too
 ```
 
-To run the integration test locally (needs root, Docker and Ubuntu/Debian; works with Dovecot 2.3 or 2.4):
+To run the integration test locally (needs root and Docker):
 
 ```sh
-sudo tests/integration/setup.sh                      # NEXTCLOUD_IMAGE=nextcloud:stable-apache to try newer
+sudo DOVECOT_IMAGE=ubuntu:22.04 tests/integration/setup.sh   # Mail-in-a-Box's Dovecot (2.3.16) in a container
+# omit DOVECOT_IMAGE to use this machine's Dovecot (apt-based systems); NEXTCLOUD_IMAGE=nextcloud:stable-apache to try newer
 uv run python tests/integration/smtp_server.py /srv/miab-test/test.env &
 set -a; . /srv/miab-test/test.env; set +a
 uv run pytest -v tests/test_integration.py
@@ -88,9 +89,12 @@ uv run pytest -v tests/test_integration.py
 - Any change that touches IMAP, SMTP or DAV behaviour should add or extend an assertion in
   `tests/test_integration.py`. Unit tests can't catch server quirks.
 - The integration test must only touch data it creates: tag it with the per-run `tag` and clean it up.
-- CI runs the integration test twice: on Dovecot 2.3 with Nextcloud 27 (what Mail-in-a-Box runs), and on
-  Dovecot 2.4 with the latest stable Nextcloud. Both must pass. `tests/integration/setup.sh` writes a config
-  for each Dovecot version, so when you change one, change the other to match.
+- CI runs the integration test twice, both on `ubuntu-latest` with Dovecot in a container: Ubuntu 22.04's
+  Dovecot 2.3.16 with Nextcloud 27 (exactly what Mail-in-a-Box runs), and Ubuntu 26.04's Dovecot 2.4 with the
+  latest stable Nextcloud. Both must pass. `tests/integration/dovecot.sh` writes a config for each Dovecot
+  version, so when you change one, change the other to match. If Mail-in-a-Box moves to a newer Ubuntu,
+  change the first job's `dovecot:` image. Releases past end of life keep working, because `dovecot.sh`
+  falls back to `old-releases.ubuntu.com`.
 
 ## Safety
 
